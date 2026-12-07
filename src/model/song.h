@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <map>
 #include <vector>
 
 namespace lcms {
@@ -58,6 +59,7 @@ struct Song {
     QString soundFontPath;
     Effects effects;
     std::vector<Track> tracks;
+    std::map<int, QString> barNames;   // bar index (0-based) -> nickname
 };
 
 struct PresetInfo {
@@ -112,6 +114,53 @@ inline QColor trackColor(std::size_t index)
         QColor("#bd91ef"), QColor("#ed8295"), QColor("#7cbad8"),
         QColor("#b7c96a"), QColor("#e08a5b"), QColor("#d28ac7")};
     return colors[index % (sizeof(colors) / sizeof(colors[0]))];
+}
+
+// Inserts an empty bar (4 beats) at barStart: notes after it move right, sustained notes grow.
+inline void insertBarInSong(Song &song, double barStart)
+{
+    const int bar = static_cast<int>(std::lround(barStart / 4.0));
+    for (Track &track : song.tracks)
+        for (Note &note : track.notes) {
+            if (note.start >= barStart - 1e-9)
+                note.start += 4.0;
+            else if (note.start + note.length > barStart + 1e-9)
+                note.length += 4.0;
+        }
+    std::map<int, QString> moved;
+    for (const auto &[k, v] : song.barNames)
+        moved[k >= bar ? k + 1 : k] = v;
+    song.barNames = moved;
+}
+
+// Removes the bar starting at barStart: its notes are deleted, later notes move left, sustained notes shrink.
+inline void removeBarFromSong(Song &song, double barStart)
+{
+    const int bar = static_cast<int>(std::lround(barStart / 4.0));
+    const double barEnd = barStart + 4.0;
+    for (Track &track : song.tracks) {
+        auto &notes = track.notes;
+        notes.erase(std::remove_if(notes.begin(), notes.end(), [&](const Note &n) {
+                        return n.start >= barStart - 1e-9 && n.start < barEnd - 1e-9;
+                    }),
+                    notes.end());
+        for (Note &note : notes) {
+            if (note.start >= barEnd - 1e-9) {
+                note.start -= 4.0;
+            } else if (note.start < barStart && note.start + note.length > barStart + 1e-9) {
+                const double end = note.start + note.length;
+                note.length = end <= barEnd ? barStart - note.start : note.length - 4.0;
+                note.length = std::max(0.0625, note.length);
+            }
+        }
+    }
+    std::map<int, QString> moved;
+    for (const auto &[k, v] : song.barNames) {
+        if (k == bar)
+            continue;
+        moved[k > bar ? k - 1 : k] = v;
+    }
+    song.barNames = moved;
 }
 
 }  // namespace lcms

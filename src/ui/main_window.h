@@ -66,6 +66,11 @@ private:
     void renameTrack();
     void chooseInstrument();
     void randomInstrument();
+    void addBar();
+    void removeBar();
+    void confirmRemoveBar(double barStart);
+    void insertBarAt(double barStart);
+    void renameBar(int bar);
     void onTempoChanged(int value);
 
     AudioEngine m_audio;

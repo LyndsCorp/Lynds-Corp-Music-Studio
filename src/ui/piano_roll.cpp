@@ -133,8 +133,16 @@ void PianoRoll::paintEvent(QPaintEvent *)
         p.drawLine(x, kTopMargin, x, gridBottom);
         if (bar) {
             p.setPen(QColor("#d6e0ef"));
-            p.drawText(QRect(x + 5, 2, 170, kTopMargin - 4), Qt::AlignLeft | Qt::AlignVCenter,
-                       QStringLiteral("Compás %1 · %2 s").arg(b / 4 + 1).arg(beatsToSeconds(b, m_bpm), 0, 'f', 2));
+            {
+                const int barIndex = b / 4;
+                QString label = QStringLiteral("Compás %1").arg(barIndex + 1);
+                const auto &names = m_project.song().barNames;
+                const auto it = names.find(barIndex);
+                if (it != names.end() && !it->second.isEmpty())
+                    label += QStringLiteral(" · %1").arg(it->second);
+                label += QStringLiteral(" · %1 s").arg(beatsToSeconds(b, m_bpm), 0, 'f', 2);
+                p.drawText(QRect(x + 5, 2, 320, kTopMargin - 4), Qt::AlignLeft | Qt::AlignVCenter, label);
+            }
         }
     }
 
@@ -312,6 +320,15 @@ void PianoRoll::keyPressEvent(QKeyEvent *event)
 
 void PianoRoll::contextMenuEvent(QContextMenuEvent *event)
 {
+    if (event->pos().y() < kTopMargin) {
+        const int bar = static_cast<int>(std::floor(beatAt(event->pos().x()) / 4.0));
+        QMenu menu(this);
+        menu.addAction(QStringLiteral("Renombrar"), [this, bar] { emit renameBarRequested(bar); });
+        menu.addAction(QStringLiteral("Eliminar compás"), [this, bar] { emit barRemoveRequested(bar * 4.0); });
+        menu.addAction(QStringLiteral("Añadir compás"), [this, bar] { emit addBarRequested(bar * 4.0); });
+        menu.exec(event->globalPos());
+        return;
+    }
     const int hit = noteAt(event->pos());
     if (hit < 0)
         return;
