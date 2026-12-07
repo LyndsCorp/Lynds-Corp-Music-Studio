@@ -2,6 +2,22 @@
 
 **Lynds Corp Music Studio (LCMS)** es un estudio musical de escritorio escrito en **C++17 + Qt 6**, con **FluidSynth** como motor de síntesis y **Qt Multimedia** para enviar el audio al dispositivo predeterminado de KDE. Está pensado para que puedas empezar a crear música rápidamente y, al mismo tiempo, sacar mucho partido a los instrumentos de tus SoundFonts.
 
+## Instalar dependencias
+
+Ejecuta:
+``` bash
+sudo apt install fluid-soundfont-gm
+```
+Para instalar un `.sf2` con muchos instrumentos.
+Este se instalará en
+```
+/usr/share/sounds/sf2/
+```
+Con el nombre de
+```
+FluidR3_GM.sf2
+```
+
 ## Funciones
 
 ### 🎹 SoundFonts e instrumentos

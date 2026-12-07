@@ -36,6 +36,9 @@ signals:
     void seekRequested(double beat);
     void playFromRequested(double beat);
     void selectionChanged();
+    void barRemoveRequested(double barStart);
+    void addBarRequested(double barStart);
+    void renameBarRequested(int bar);
 
 protected:
     void paintEvent(QPaintEvent *) override;

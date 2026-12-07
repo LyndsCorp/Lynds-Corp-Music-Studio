@@ -110,6 +110,12 @@ bool readProjectFile(const QString &path, Song &song, QString &soundFontPath, QS
             continue;
         loaded.tracks.push_back(readTrack(tv.toObject()));
     }
+    for (const QJsonValue &bv : root.value(QStringLiteral("barNames")).toArray()) {
+        const QJsonObject bo = bv.toObject();
+        const QString name = bo.value(QStringLiteral("name")).toString();
+        if (!name.isEmpty())
+            loaded.barNames[bo.value(QStringLiteral("bar")).toInt()] = name;
+    }
     if (loaded.tracks.empty()) {
         Track fallback;
         fallback.name = QStringLiteral("Pista 1");
@@ -173,6 +179,15 @@ bool writeProjectFile(const QString &path, const Song &song, QString &error)
         tracks.append(to);
     }
     root[QStringLiteral("tracks")] = tracks;
+
+    QJsonArray barNames;
+    for (const auto &[bar, name] : song.barNames) {
+        QJsonObject bo;
+        bo[QStringLiteral("bar")] = bar;
+        bo[QStringLiteral("name")] = name;
+        barNames.append(bo);
+    }
+    root[QStringLiteral("barNames")] = barNames;
 
     const QByteArray bytes = QJsonDocument(root).toJson(QJsonDocument::Indented);
     QSaveFile file(path);

@@ -361,13 +361,6 @@ void MainWindow::buildUi()
     });
     sideLayout->addWidget(trackBox);
 
-    auto *tip = new QLabel(QStringLiteral(
-        "Arrastra en el piano roll para dibujar. Clic derecho sobre una nota: silenciar, duplicar o borrar. "
-        "Tecla M silencia la nota seleccionada. Clic en la regla de compases mueve la línea de ejecución; "
-        "doble clic reproduce desde ahí. Ctrl+Z deshace cualquier cambio."));
-    tip->setWordWrap(true);
-    tip->setObjectName(QStringLiteral("tipLabel"));
-    sideLayout->addWidget(tip);
 
     // ---- Editor tabs ----
     auto *tabs = new QTabWidget;
@@ -405,6 +398,9 @@ void MainWindow::buildUi()
     connect(m_roll, &PianoRoll::selectionChanged, this, [this] { updateNotePanel(); });
     connect(m_roll, &PianoRoll::seekRequested, this, [this](double b) { m_transport.seek(b); });
     connect(m_roll, &PianoRoll::playFromRequested, this, [this](double b) { m_transport.playFrom(b); });
+    connect(m_roll, &PianoRoll::barRemoveRequested, this, [this](double b) { confirmRemoveBar(b); });
+    connect(m_roll, &PianoRoll::addBarRequested, this, [this](double b) { insertBarAt(b); });
+    connect(m_roll, &PianoRoll::renameBarRequested, this, [this](int bar) { renameBar(bar); });
     connect(m_mixer, &MixerView::trackSelected, this, [this](int row) { selectTrack(row); });
     connect(m_snap, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
         m_roll->setSnap(m_snap->currentData().toDouble());
@@ -993,6 +989,60 @@ void MainWindow::onTempoChanged(int value)
         return true;
     });
     m_transport.rebase(beatNow);
+}
+
+void MainWindow::addBar()
+{
+    insertBarAt(std::floor(m_transport.position() / 4.0) * 4.0);
+}
+
+void MainWindow::insertBarAt(double barStart)
+{
+    m_project.edit(QStringLiteral("Añadir compás"), [barStart](Song &s) {
+        insertBarInSong(s, barStart);
+        return true;
+    });
+    statusBar()->showMessage(QStringLiteral("Compás insertado en %1").arg(static_cast<int>(barStart / 4.0) + 1), 2500);
+}
+
+void MainWindow::renameBar(int bar)
+{
+    const auto &names = m_project.song().barNames;
+    const auto it = names.find(bar);
+    const QString current = it == names.end() ? QString() : it->second;
+    bool ok = false;
+    const QString name = QInputDialog::getText(this, QStringLiteral("Renombrar compás"),
+                                               QStringLiteral("Apodo del compás %1 (vacío para quitarlo):").arg(bar + 1),
+                                               QLineEdit::Normal, current, &ok).trimmed();
+    if (!ok || name == current)
+        return;
+    m_project.edit(QStringLiteral("Renombrar compás"), [bar, name](Song &s) {
+        if (name.isEmpty())
+            s.barNames.erase(bar);
+        else
+            s.barNames[bar] = name;
+        return true;
+    });
+}
+
+void MainWindow::removeBar()
+{
+    confirmRemoveBar(std::floor(m_transport.position() / 4.0) * 4.0);
+}
+
+void MainWindow::confirmRemoveBar(double barStart)
+{
+    const int bar = static_cast<int>(barStart / 4.0) + 1;
+    const auto answer = QMessageBox::question(
+        this, QStringLiteral("Borrar compás"),
+        QStringLiteral("¿Borrar el compás %1 y todas sus notas? Los compases posteriores se desplazan.").arg(bar));
+    if (answer != QMessageBox::Yes)
+        return;
+    m_project.edit(QStringLiteral("Borrar compás"), [barStart](Song &s) {
+        removeBarFromSong(s, barStart);
+        return true;
+    });
+    statusBar()->showMessage(QStringLiteral("Compás %1 borrado").arg(bar), 2500);
 }
 
 }  // namespace lcms
