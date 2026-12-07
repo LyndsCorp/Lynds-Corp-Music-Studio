@@ -1,0 +1,998 @@
+#include "ui/main_window.h"
+
+#include "io/exporter.h"
+#include "io/project_file.h"
+#include "ui/dialogs.h"
+#include "ui/mixer_view.h"
+#include "ui/piano_roll.h"
+#include "ui/theme.h"
+
+#include <QAction>
+#include <QApplication>
+#include <QFont>
+#include <QLineEdit>
+#include <QScrollArea>
+#include <QCheckBox>
+#include <QCloseEvent>
+#include <QComboBox>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QFrame>
+#include <QHBoxLayout>
+#include <QInputDialog>
+#include <QKeyEvent>
+#include <QKeySequence>
+#include <QLabel>
+#include <QListWidget>
+#include <QMessageBox>
+#include <QPushButton>
+#include <QRandomGenerator>
+#include <QShortcut>
+#include <QSlider>
+#include <QSpinBox>
+#include <QSplitter>
+#include <QStandardPaths>
+#include <QStatusBar>
+#include <QTabWidget>
+#include <QVBoxLayout>
+
+#include <algorithm>
+#include <cmath>
+
+namespace lcms {
+
+namespace {
+
+QPushButton *makeButton(const QString &text, const char *kind = nullptr)
+{
+    auto *button = new QPushButton(text);
+    button->setMinimumHeight(34);
+    button->setCursor(Qt::PointingHandCursor);
+    if (kind)
+        button->setProperty("kind", kind);
+    return button;
+}
+
+// Points tracks that use an instrument missing from the loaded SoundFont to the first available one.
+void sanitizeTracks(Song &song, const std::vector<PresetInfo> &presets)
+{
+    if (presets.empty())
+        return;
+    for (Track &t : song.tracks) {
+        const bool found = std::any_of(presets.begin(), presets.end(), [&t](const PresetInfo &p) {
+            return p.bank == t.bank && p.preset == t.preset;
+        });
+        if (!found) {
+            t.bank = presets.front().bank;
+            t.preset = presets.front().preset;
+        }
+    }
+}
+
+}  // namespace
+
+MainWindow::MainWindow()
+    : m_transport(m_audio, m_project, this),
+      m_settings(QStringLiteral("Lynds Corp"), QStringLiteral("Lynds Corp Music Studio"))
+{
+    setWindowTitle(QStringLiteral("Lynds Corp Music Studio"));
+    resize(1450, 920);
+    setMinimumSize(1080, 720);
+    buildUi();
+
+    connect(&m_project, &Project::songChanged, this, [this] { refreshAll(); });
+    connect(&m_project, &Project::modifiedChanged, this, [this](bool) { updateTitle(); });
+    connect(&m_transport, &Transport::positionChanged, this, [this](double b) { onPosition(b); });
+    connect(&m_transport, &Transport::playingChanged, this, [this](bool) { updateTransportUi(m_transport.position()); });
+
+    const QByteArray geometry = m_settings.value(QStringLiteral("windowGeometry")).toByteArray();
+    if (!geometry.isEmpty())
+        restoreGeometry(geometry);
+
+    restoreLastSession();
+    refreshAll();
+
+    if (!m_audio.synthReady())
+        statusBar()->showMessage(QStringLiteral("No se pudo iniciar FluidSynth. Revisa libfluidsynth."));
+    else if (!m_audio.outputReady())
+        statusBar()->showMessage(QStringLiteral("Sin salida de audio: %1").arg(m_audio.outputError()));
+}
+
+void MainWindow::closeEvent(QCloseEvent *event)
+{
+    if (!confirmDiscard()) {
+        event->ignore();
+        return;
+    }
+    m_transport.stop();
+    m_settings.setValue(QStringLiteral("windowGeometry"), saveGeometry());
+    QMainWindow::closeEvent(event);
+}
+
+bool MainWindow::eventFilter(QObject *watched, QEvent *event)
+{
+    if (watched == m_trackList && event->type() == QEvent::KeyPress) {
+        auto *key = static_cast<QKeyEvent *>(event);
+        if (key->key() == Qt::Key_Delete || key->key() == Qt::Key_Backspace) {
+            removeTrack();
+            return true;
+        }
+    }
+    return QMainWindow::eventFilter(watched, event);
+}
+
+void MainWindow::buildUi()
+{
+    auto *central = new QWidget(this);
+    auto *root = new QVBoxLayout(central);
+    root->setContentsMargins(16, 12, 16, 10);
+    root->setSpacing(10);
+
+    // ---- Header: file and edit actions ----
+    auto *header = new QHBoxLayout;
+    auto *title = new QLabel(QStringLiteral("Lynds Corp Music Studio"));
+    QFont titleFont = title->font();
+    titleFont.setPointSize(18);
+    titleFont.setBold(true);
+    title->setFont(titleFont);
+    header->addWidget(title);
+    m_soundFontStatus = new QLabel(QStringLiteral("Sin SoundFont"));
+    m_soundFontStatus->setObjectName(QStringLiteral("mutedLabel"));
+    header->addWidget(m_soundFontStatus, 1);
+
+    auto *newBtn = makeButton(QStringLiteral("Nuevo"));
+    auto *sfBtn = makeButton(QStringLiteral("Abrir SF2"), "primary");
+    auto *openBtn = makeButton(QStringLiteral("Abrir .lcms"));
+    auto *saveBtn = makeButton(QStringLiteral("Guardar"));
+    auto *saveAsBtn = makeButton(QStringLiteral("Guardar como"));
+    auto *exportBtn = makeButton(QStringLiteral("Exportar…"), "success");
+
+    m_undoAction = m_project.undoStack()->createUndoAction(this);
+    m_undoAction->setShortcut(QKeySequence::Undo);
+    m_redoAction = m_project.undoStack()->createRedoAction(this);
+    m_redoAction->setShortcuts({QKeySequence(Qt::CTRL | Qt::Key_Y), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Z)});
+    addAction(m_undoAction);
+    addAction(m_redoAction);
+    auto *undoBtn = makeButton(QStringLiteral("↶ Deshacer"));
+    auto *redoBtn = makeButton(QStringLiteral("↷ Rehacer"));
+    connect(undoBtn, &QPushButton::clicked, m_undoAction, &QAction::trigger);
+    connect(redoBtn, &QPushButton::clicked, m_redoAction, &QAction::trigger);
+    connect(m_undoAction, &QAction::changed, undoBtn, [undoBtn, this] {
+        undoBtn->setEnabled(m_undoAction->isEnabled());
+        undoBtn->setToolTip(m_undoAction->text());
+    });
+    connect(m_redoAction, &QAction::changed, redoBtn, [redoBtn, this] {
+        redoBtn->setEnabled(m_redoAction->isEnabled());
+        redoBtn->setToolTip(m_redoAction->text());
+    });
+
+    for (QWidget *w : {static_cast<QWidget *>(newBtn), static_cast<QWidget *>(sfBtn), static_cast<QWidget *>(openBtn),
+                       static_cast<QWidget *>(saveBtn), static_cast<QWidget *>(saveAsBtn), static_cast<QWidget *>(undoBtn),
+                       static_cast<QWidget *>(redoBtn), static_cast<QWidget *>(exportBtn)})
+        header->addWidget(w);
+    root->addLayout(header);
+
+    connect(newBtn, &QPushButton::clicked, this, [this] { newProject(); });
+    connect(sfBtn, &QPushButton::clicked, this, [this] { chooseSoundFont(); });
+    connect(openBtn, &QPushButton::clicked, this, [this] { openProject(); });
+    connect(saveBtn, &QPushButton::clicked, this, [this] { saveProject(false); });
+    connect(saveAsBtn, &QPushButton::clicked, this, [this] { saveProject(true); });
+    connect(exportBtn, &QPushButton::clicked, this, [this] { exportDialog(); });
+
+    // ---- Transport ----
+    auto *transport = new QHBoxLayout;
+    transport->setSpacing(8);
+    m_playButton = makeButton(QStringLiteral("▶ Reproducir"), "success");
+    auto *stopBtn = makeButton(QStringLiteral("⏹ Parar"));
+    auto *startBtn = makeButton(QStringLiteral("⏮"));
+    auto *backBtn = makeButton(QStringLiteral("⏪"));
+    auto *fwdBtn = makeButton(QStringLiteral("⏩"));
+    startBtn->setToolTip(QStringLiteral("Volver al principio"));
+    backBtn->setToolTip(QStringLiteral("Retroceder un compás"));
+    fwdBtn->setToolTip(QStringLiteral("Avanzar un compás"));
+    for (QWidget *w : {static_cast<QWidget *>(m_playButton), static_cast<QWidget *>(stopBtn), static_cast<QWidget *>(startBtn),
+                       static_cast<QWidget *>(backBtn), static_cast<QWidget *>(fwdBtn)})
+        transport->addWidget(w);
+    connect(m_playButton, &QPushButton::clicked, this, [this] { togglePlayback(); });
+    connect(stopBtn, &QPushButton::clicked, this, [this] { m_transport.stop(); });
+    connect(startBtn, &QPushButton::clicked, this, [this] { m_transport.seek(0.0); });
+    connect(backBtn, &QPushButton::clicked, this, [this] { m_transport.jumpBars(-1); });
+    connect(fwdBtn, &QPushButton::clicked, this, [this] { m_transport.jumpBars(1); });
+
+    transport->addSpacing(12);
+    transport->addWidget(new QLabel(QStringLiteral("Tempo")));
+    m_tempo = new QSpinBox;
+    m_tempo->setRange(30, 300);
+    m_tempo->setSuffix(QStringLiteral(" BPM"));
+    m_tempo->setFixedWidth(110);
+    transport->addWidget(m_tempo);
+    connect(m_tempo, qOverload<int>(&QSpinBox::valueChanged), this, [this](int v) { onTempoChanged(v); });
+
+    m_loop = new QCheckBox(QStringLiteral("Bucle"));
+    transport->addWidget(m_loop);
+    connect(m_loop, &QCheckBox::toggled, this, [this](bool on) {
+        if (m_project.song().loop != on)
+            m_project.edit(QStringLiteral("Bucle"), [on](Song &s) { s.loop = on; return true; });
+    });
+
+    transport->addSpacing(10);
+    transport->addWidget(new QLabel(QStringLiteral("Master")));
+    m_masterVolume = new QSlider(Qt::Horizontal);
+    m_masterVolume->setRange(0, 100);
+    m_masterVolume->setFixedWidth(130);
+    transport->addWidget(m_masterVolume);
+    m_volumeValue = new QLabel;
+    m_volumeValue->setMinimumWidth(42);
+    transport->addWidget(m_volumeValue);
+    connect(m_masterVolume, &QSlider::sliderPressed, this, [this] { m_project.beginDrag(); });
+    connect(m_masterVolume, &QSlider::sliderReleased, this, [this] { m_project.commitDrag(QStringLiteral("Volumen general")); });
+    connect(m_masterVolume, &QSlider::valueChanged, this, [this](int v) {
+        const double vol = v / 100.0;
+        if (std::abs(m_project.song().volume - vol) < 1e-9)
+            return;
+        if (m_masterVolume->isSliderDown())
+            m_project.updateDrag([vol](Song &s) { s.volume = vol; });
+        else
+            m_project.edit(QStringLiteral("Volumen general"), [vol](Song &s) { s.volume = vol; return true; });
+    });
+
+    auto *effectsBtn = makeButton(QStringLiteral("Efectos"));
+    transport->addWidget(effectsBtn);
+    connect(effectsBtn, &QPushButton::clicked, this, [this] {
+        m_project.beginDrag();
+        editEffects(this, m_project.song().effects, [this](const Effects &fx) {
+            m_project.updateDrag([fx](Song &s) { s.effects = fx; });
+        });
+        m_project.commitDrag(QStringLiteral("Efectos"));
+    });
+
+    transport->addStretch();
+    m_snap = new QComboBox;
+    m_snap->addItem(QStringLiteral("Cuadrícula 1/4"), 0.25);
+    m_snap->addItem(QStringLiteral("Cuadrícula 1/8"), 0.125);
+    m_snap->addItem(QStringLiteral("Cuadrícula 1/16"), 0.0625);
+    m_snap->setFixedWidth(180);
+    transport->addWidget(m_snap);
+    root->addLayout(transport);
+
+    // ---- Timeline: position in seconds ----
+    auto *timeline = new QHBoxLayout;
+    auto *hint = new QLabel(QStringLiteral("Posición"));
+    hint->setObjectName(QStringLiteral("mutedLabel"));
+    timeline->addWidget(hint);
+    m_timeLabel = new QLabel;
+    m_timeLabel->setMinimumWidth(230);
+    timeline->addWidget(m_timeLabel);
+    m_positionSlider = new QSlider(Qt::Horizontal);
+    m_positionSlider->setRange(0, 10000);
+    m_positionSlider->setToolTip(QStringLiteral("Arrastra para buscar cualquier punto de la canción"));
+    timeline->addWidget(m_positionSlider, 1);
+    m_totalLabel = new QLabel;
+    m_totalLabel->setMinimumWidth(110);
+    timeline->addWidget(m_totalLabel);
+    root->addLayout(timeline);
+    connect(m_positionSlider, &QSlider::sliderMoved, this, [this](int v) {
+        m_transport.seek(songLengthBeats(m_project.song()) * v / 10000.0);
+    });
+
+    // ---- Main split: side panel + editor ----
+    auto *splitter = new QSplitter(Qt::Horizontal);
+    splitter->setChildrenCollapsible(false);
+
+    auto *side = new QWidget;
+    side->setMinimumWidth(280);
+    side->setMaximumWidth(360);
+    auto *sideLayout = new QVBoxLayout(side);
+    sideLayout->setContentsMargins(0, 0, 8, 0);
+
+    auto *sfBox = new QFrame;
+    sfBox->setObjectName(QStringLiteral("panel"));
+    auto *sfLayout = new QVBoxLayout(sfBox);
+    auto *sfTitle = new QLabel(QStringLiteral("SoundFont"));
+    sfTitle->setObjectName(QStringLiteral("sectionTitle"));
+    sfLayout->addWidget(sfTitle);
+    m_soundFontName = new QLabel(QStringLiteral("Todavía no has cargado ningún SF2."));
+    m_soundFontName->setWordWrap(true);
+    m_soundFontName->setObjectName(QStringLiteral("mutedLabel"));
+    sfLayout->addWidget(m_soundFontName);
+    auto *browseBtn = makeButton(QStringLiteral("Explorar instrumentos"), "primary");
+    sfLayout->addWidget(browseBtn);
+    sideLayout->addWidget(sfBox);
+    connect(browseBtn, &QPushButton::clicked, this, [this] { chooseInstrument(); });
+
+    auto *trackHeader = new QHBoxLayout;
+    auto *trackTitle = new QLabel(QStringLiteral("Pistas"));
+    trackTitle->setObjectName(QStringLiteral("sectionTitle"));
+    trackHeader->addWidget(trackTitle);
+    trackHeader->addStretch();
+    sideLayout->addLayout(trackHeader);
+
+    m_trackList = new QListWidget;
+    m_trackList->setMinimumHeight(170);
+    m_trackList->installEventFilter(this);
+    sideLayout->addWidget(m_trackList, 1);
+    connect(m_trackList, &QListWidget::currentRowChanged, this, [this](int row) { selectTrack(row); });
+
+    auto *trackButtons = new QHBoxLayout;
+    auto *addBtn = makeButton(QStringLiteral("Añadir"), "primary");
+    auto *dupBtn = makeButton(QStringLiteral("Duplicar"));
+    auto *delBtn = makeButton(QStringLiteral("🗑️"), "danger");
+    trackButtons->addWidget(addBtn);
+    trackButtons->addWidget(dupBtn);
+    trackButtons->addWidget(delBtn);
+    sideLayout->addLayout(trackButtons);
+    connect(addBtn, &QPushButton::clicked, this, [this] { addTrack(); });
+    connect(dupBtn, &QPushButton::clicked, this, [this] { duplicateTrack(); });
+    connect(delBtn, &QPushButton::clicked, this, [this] { removeTrack(); });
+
+    auto *trackBox = new QFrame;
+    trackBox->setObjectName(QStringLiteral("panel"));
+    auto *trackLayout = new QVBoxLayout(trackBox);
+    m_trackName = new QLabel;
+    m_trackName->setWordWrap(true);
+    trackLayout->addWidget(m_trackName);
+    m_trackInstrument = new QLabel;
+    m_trackInstrument->setObjectName(QStringLiteral("mutedLabel"));
+    m_trackInstrument->setWordWrap(true);
+    trackLayout->addWidget(m_trackInstrument);
+    auto *instrumentRow = new QHBoxLayout;
+    auto *chooseBtn = makeButton(QStringLiteral("Elegir"), "primary");
+    auto *randomBtn = makeButton(QStringLiteral("Aleatorio"));
+    instrumentRow->addWidget(chooseBtn);
+    instrumentRow->addWidget(randomBtn);
+    trackLayout->addLayout(instrumentRow);
+    connect(chooseBtn, &QPushButton::clicked, this, [this] { chooseInstrument(); });
+    connect(randomBtn, &QPushButton::clicked, this, [this] { randomInstrument(); });
+    auto *renameBtn = makeButton(QStringLiteral("Renombrar"));
+    trackLayout->addWidget(renameBtn);
+    connect(renameBtn, &QPushButton::clicked, this, [this] { renameTrack(); });
+    auto *flags = new QHBoxLayout;
+    m_trackMute = new QCheckBox(QStringLiteral("Silenciar pista"));
+    m_trackSolo = new QCheckBox(QStringLiteral("Solo"));
+    flags->addWidget(m_trackMute);
+    flags->addWidget(m_trackSolo);
+    trackLayout->addLayout(flags);
+    connect(m_trackMute, &QCheckBox::toggled, this, [this](bool on) {
+        setTrackField(m_project, m_currentTrack, &Track::muted, on,
+                      on ? QStringLiteral("Silenciar pista") : QStringLiteral("Activar pista"));
+    });
+    connect(m_trackSolo, &QCheckBox::toggled, this, [this](bool on) {
+        setTrackField(m_project, m_currentTrack, &Track::solo, on, QStringLiteral("Solo"));
+    });
+    sideLayout->addWidget(trackBox);
+
+    auto *tip = new QLabel(QStringLiteral(
+        "Arrastra en el piano roll para dibujar. Clic derecho sobre una nota: silenciar, duplicar o borrar. "
+        "Tecla M silencia la nota seleccionada. Clic en la regla de compases mueve la línea de ejecución; "
+        "doble clic reproduce desde ahí. Ctrl+Z deshace cualquier cambio."));
+    tip->setWordWrap(true);
+    tip->setObjectName(QStringLiteral("tipLabel"));
+    sideLayout->addWidget(tip);
+
+    // ---- Editor tabs ----
+    auto *tabs = new QTabWidget;
+    auto *compPage = new QWidget;
+    auto *compLayout = new QVBoxLayout(compPage);
+    compLayout->setContentsMargins(8, 8, 8, 8);
+    m_roll = new PianoRoll(m_project);
+    auto *rollScroll = new QScrollArea;
+    rollScroll->setWidget(m_roll);
+    rollScroll->setWidgetResizable(false);
+    rollScroll->setFrameShape(QFrame::NoFrame);
+    compLayout->addWidget(rollScroll, 1);
+
+    auto *noteRow = new QHBoxLayout;
+    m_noteInfo = new QLabel;
+    m_noteInfo->setMinimumWidth(300);
+    noteRow->addWidget(m_noteInfo);
+    noteRow->addWidget(new QLabel(QStringLiteral("Velocidad")));
+    m_velocity = new QSpinBox;
+    m_velocity->setRange(1, 127);
+    noteRow->addWidget(m_velocity);
+    m_muteNoteButton = makeButton(QStringLiteral("Silenciar nota"));
+    m_quantizeButton = makeButton(QStringLiteral("Cuantizar"));
+    m_duplicateNoteButton = makeButton(QStringLiteral("Duplicar nota"));
+    m_deleteNoteButton = makeButton(QStringLiteral("Borrar nota"), "danger");
+    for (QWidget *w : {static_cast<QWidget *>(m_muteNoteButton), static_cast<QWidget *>(m_quantizeButton),
+                       static_cast<QWidget *>(m_duplicateNoteButton), static_cast<QWidget *>(m_deleteNoteButton)})
+        noteRow->addWidget(w);
+    compLayout->addLayout(noteRow);
+    tabs->addTab(compPage, QStringLiteral("Composición"));
+
+    m_mixer = new MixerView(m_project);
+    tabs->addTab(m_mixer, QStringLiteral("Mezclador"));
+
+    connect(m_roll, &PianoRoll::selectionChanged, this, [this] { updateNotePanel(); });
+    connect(m_roll, &PianoRoll::seekRequested, this, [this](double b) { m_transport.seek(b); });
+    connect(m_roll, &PianoRoll::playFromRequested, this, [this](double b) { m_transport.playFrom(b); });
+    connect(m_mixer, &MixerView::trackSelected, this, [this](int row) { selectTrack(row); });
+    connect(m_snap, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
+        m_roll->setSnap(m_snap->currentData().toDouble());
+    });
+    connect(m_velocity, qOverload<int>(&QSpinBox::valueChanged), this, [this](int v) { m_roll->setSelectedVelocity(v); });
+    connect(m_muteNoteButton, &QPushButton::clicked, this, [this] { m_roll->toggleMuteSelectedNote(); });
+    connect(m_quantizeButton, &QPushButton::clicked, this, [this] { m_roll->quantizeSelectedNote(); });
+    connect(m_duplicateNoteButton, &QPushButton::clicked, this, [this] { m_roll->duplicateSelectedNote(); });
+    connect(m_deleteNoteButton, &QPushButton::clicked, this, [this] { m_roll->deleteSelectedNote(); });
+
+    splitter->addWidget(side);
+    splitter->addWidget(tabs);
+    splitter->setStretchFactor(0, 0);
+    splitter->setStretchFactor(1, 1);
+    splitter->setSizes({320, 1080});
+    root->addWidget(splitter, 1);
+
+    setCentralWidget(central);
+    setStyleSheet(studioStyleSheet());
+
+    // ---- Shortcuts ----
+    auto *playShortcut = new QShortcut(QKeySequence(Qt::Key_Space), this);
+    connect(playShortcut, &QShortcut::activated, this, [this] { togglePlayback(); });
+    auto *saveShortcut = new QShortcut(QKeySequence::Save, this);
+    connect(saveShortcut, &QShortcut::activated, this, [this] { saveProject(false); });
+    auto *saveAsShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+S")), this);
+    connect(saveAsShortcut, &QShortcut::activated, this, [this] { saveProject(true); });
+    auto *newShortcut = new QShortcut(QKeySequence::New, this);
+    connect(newShortcut, &QShortcut::activated, this, [this] { newProject(); });
+    auto *openProjectShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+O")), this);
+    connect(openProjectShortcut, &QShortcut::activated, this, [this] { openProject(); });
+    auto *openSfShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+O")), this);
+    connect(openSfShortcut, &QShortcut::activated, this, [this] { chooseSoundFont(); });
+    auto *exportShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+E")), this);
+    connect(exportShortcut, &QShortcut::activated, this, [this] { exportDialog(); });
+}
+
+void MainWindow::restoreLastSession()
+{
+    const QString lastProject = m_settings.value(QStringLiteral("lastProjectPath")).toString();
+    if (!lastProject.isEmpty() && QFileInfo::exists(lastProject) && openProjectFile(lastProject))
+        return;
+
+    Song song = defaultSong();
+    const QString lastSf = m_settings.value(QStringLiteral("lastSoundFontPath")).toString();
+    if (!lastSf.isEmpty() && QFileInfo::exists(lastSf)) {
+        QString error;
+        if (loadSoundFontFile(lastSf, &error)) {
+            song.soundFontPath = QFileInfo(lastSf).canonicalFilePath();
+            sanitizeTracks(song, m_presets);
+        }
+    }
+    m_project.replace(song);
+}
+
+Song MainWindow::defaultSong() const
+{
+    Song song;
+    Track t;
+    t.name = QStringLiteral("Pista 1");
+    t.color = trackColor(0);
+    if (!m_presets.empty()) {
+        t.bank = m_presets.front().bank;
+        t.preset = m_presets.front().preset;
+    }
+    song.tracks.push_back(t);
+    return song;
+}
+
+// ---------- Refresh ----------
+
+void MainWindow::refreshAll()
+{
+    const Song &song = m_project.song();
+
+    m_audio.setGain(static_cast<float>(song.volume));
+    m_audio.applyEffects(song.effects);
+    for (std::size_t i = 0; i < song.tracks.size(); ++i)
+        m_audio.applyTrack(channelForTrack(i), song.tracks[i], trackAudible(song, i));
+
+    updateSoundFontLabels();
+
+    m_tempo->blockSignals(true);
+    m_tempo->setValue(static_cast<int>(std::lround(song.bpm)));
+    m_tempo->blockSignals(false);
+    m_loop->blockSignals(true);
+    m_loop->setChecked(song.loop);
+    m_loop->blockSignals(false);
+    m_masterVolume->blockSignals(true);
+    m_masterVolume->setValue(static_cast<int>(std::lround(song.volume * 100.0)));
+    m_masterVolume->blockSignals(false);
+    m_volumeValue->setText(QStringLiteral("%1%").arg(static_cast<int>(std::lround(song.volume * 100.0))));
+
+    refreshTrackList();
+    m_roll->setBpm(song.bpm);
+    m_roll->refresh();
+    updateTransportUi(m_transport.position());
+    updateTitle();
+}
+
+void MainWindow::refreshTrackList()
+{
+    const Song &song = m_project.song();
+    m_currentTrack = std::clamp(m_currentTrack, 0, std::max(0, static_cast<int>(song.tracks.size()) - 1));
+
+    m_trackList->blockSignals(true);
+    m_trackList->clear();
+    for (std::size_t i = 0; i < song.tracks.size(); ++i) {
+        const Track &t = song.tracks[i];
+        QString flags;
+        if (t.muted) flags += QStringLiteral(" ");
+        if (t.solo) flags += QStringLiteral(" ");
+        auto *item = new QListWidgetItem(QStringLiteral(" %1%2").arg(t.name, flags), m_trackList);
+        item->setForeground(t.color);
+    }
+    m_trackList->setCurrentRow(song.tracks.empty() ? -1 : m_currentTrack);
+    m_trackList->blockSignals(false);
+
+    if (m_roll->trackIndex() != m_currentTrack)
+        m_roll->setTrack(m_currentTrack);
+    updateTrackPanel();
+}
+
+void MainWindow::updateTrackPanel()
+{
+    const Song &song = m_project.song();
+    const bool valid = m_currentTrack >= 0 && m_currentTrack < static_cast<int>(song.tracks.size());
+    m_trackMute->setEnabled(valid);
+    m_trackSolo->setEnabled(valid);
+    m_trackMute->blockSignals(true);
+    m_trackSolo->blockSignals(true);
+    if (!valid) {
+        m_trackName->setText(QStringLiteral("Ninguna pista"));
+        m_trackInstrument->setText(QString());
+        m_trackMute->setChecked(false);
+        m_trackSolo->setChecked(false);
+    } else {
+        const Track &t = song.tracks[static_cast<std::size_t>(m_currentTrack)];
+        m_trackName->setText(t.name);
+        const auto it = std::find_if(m_presets.begin(), m_presets.end(), [&t](const PresetInfo &p) {
+            return p.bank == t.bank && p.preset == t.preset;
+        });
+        m_trackInstrument->setText(it == m_presets.end()
+            ? QStringLiteral("Banco %1 · Programa %2").arg(t.bank).arg(t.preset)
+            : QStringLiteral("%1 · Banco %2 · Programa %3").arg(it->name).arg(it->bank).arg(it->preset));
+        m_trackMute->setChecked(t.muted);
+        m_trackSolo->setChecked(t.solo);
+    }
+    m_trackMute->blockSignals(false);
+    m_trackSolo->blockSignals(false);
+    updateNotePanel();
+}
+
+void MainWindow::updateNotePanel()
+{
+    const Song &song = m_project.song();
+    const int ti = m_currentTrack;
+    const int si = m_roll->selectedNote();
+    const bool valid = ti >= 0 && ti < static_cast<int>(song.tracks.size()) && si >= 0 &&
+                       si < static_cast<int>(song.tracks[static_cast<std::size_t>(ti)].notes.size());
+
+    if (!valid) {
+        m_noteInfo->setText(QStringLiteral("Ninguna nota seleccionada"));
+    } else {
+        const Note &n = song.tracks[static_cast<std::size_t>(ti)].notes[static_cast<std::size_t>(si)];
+        m_noteInfo->setText(QStringLiteral("%1%2 · inicio %3 s · duración %4 s")
+                                .arg(pitchName(n.pitch))
+                                .arg(n.muted ? QStringLiteral(" (silenciada)") : QString())
+                                .arg(beatsToSeconds(n.start, song.bpm), 0, 'f', 2)
+                                .arg(beatsToSeconds(n.length, song.bpm), 0, 'f', 2));
+        m_velocity->blockSignals(true);
+        m_velocity->setValue(n.velocity);
+        m_velocity->blockSignals(false);
+        m_muteNoteButton->setText(n.muted ? QStringLiteral("Activar nota") : QStringLiteral("Silenciar nota"));
+    }
+    m_velocity->setEnabled(valid);
+    m_muteNoteButton->setEnabled(valid);
+    m_duplicateNoteButton->setEnabled(valid);
+    m_quantizeButton->setEnabled(valid);
+    m_deleteNoteButton->setEnabled(valid);
+}
+
+void MainWindow::updateTransportUi(double beat)
+{
+    const Song &song = m_project.song();
+    const double end = songLengthBeats(song);
+    const double b = std::clamp(beat, 0.0, end);
+
+    m_timeLabel->setText(QStringLiteral("%1 s · compás %2")
+                             .arg(beatsToSeconds(b, song.bpm), 0, 'f', 2)
+                             .arg(static_cast<int>(b / 4.0) + 1));
+    m_totalLabel->setText(QStringLiteral("/ %1 s").arg(beatsToSeconds(end, song.bpm), 0, 'f', 2));
+
+    if (!m_positionSlider->isSliderDown()) {
+        m_positionSlider->blockSignals(true);
+        m_positionSlider->setValue(static_cast<int>(std::lround(b / end * 10000.0)));
+        m_positionSlider->blockSignals(false);
+    }
+
+    if (m_transport.isPlaying())
+        m_playButton->setText(QStringLiteral("⏸ Pausar"));
+    else if (b > 0.0001)
+        m_playButton->setText(QStringLiteral("▶ Reanudar"));
+    else
+        m_playButton->setText(QStringLiteral("▶ Reproducir"));
+}
+
+void MainWindow::onPosition(double beat)
+{
+    m_roll->setPlayhead(beat);
+    updateTransportUi(beat);
+}
+
+void MainWindow::updateSoundFontLabels()
+{
+    const QString path = m_project.song().soundFontPath;
+    if (path.isEmpty() || !m_audio.hasSoundFont()) {
+        m_soundFontStatus->setText(QStringLiteral("Sin SoundFont"));
+        m_soundFontName->setText(QStringLiteral("Todavía no has cargado ningún SF2."));
+        return;
+    }
+    const QFileInfo info(path);
+    m_soundFontStatus->setText(QStringLiteral("%1 · %2 instrumentos").arg(info.fileName()).arg(m_presets.size()));
+    m_soundFontName->setText(info.fileName() + QStringLiteral("\n") + path);
+}
+
+void MainWindow::updateTitle()
+{
+    QString title = QStringLiteral("Lynds Corp Music Studio");
+    if (!m_project.filePath().isEmpty())
+        title += QStringLiteral(" — %1").arg(QFileInfo(m_project.filePath()).fileName());
+    if (m_project.isModified())
+        title += QStringLiteral(" *");
+    setWindowTitle(title);
+}
+
+void MainWindow::selectTrack(int row)
+{
+    if (row < 0 || (row == m_currentTrack && m_roll->trackIndex() == row))
+        return;
+    m_currentTrack = row;
+    m_roll->setTrack(row);
+    updateTrackPanel();
+}
+
+void MainWindow::togglePlayback()
+{
+    if (m_transport.isPlaying()) {
+        m_transport.pause();
+        return;
+    }
+    if (!m_audio.hasSoundFont()) {
+        QMessageBox::information(this, QStringLiteral("Primero carga un SoundFont"),
+                                 QStringLiteral("Pulsa «Abrir SF2» para escuchar los instrumentos."));
+        return;
+    }
+    if (!m_audio.outputReady()) {
+        QMessageBox::warning(this, QStringLiteral("No hay salida de audio"), m_audio.outputError());
+        return;
+    }
+    m_transport.play();
+}
+
+// ---------- SoundFont ----------
+
+bool MainWindow::loadSoundFontFile(const QString &path, QString *error)
+{
+    if (!m_audio.loadSoundFont(path, error))
+        return false;
+    m_presets = m_audio.presets();
+    return true;
+}
+
+void MainWindow::chooseSoundFont()
+{
+    const QString start = m_settings.value(QStringLiteral("lastSoundFontPath")).toString();
+    const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("Abrir SoundFont"), start,
+                                                      QStringLiteral("SoundFonts (*.sf2 *.sf3);;Todos los archivos (*)"));
+    if (path.isEmpty())
+        return;
+    QString error;
+    if (!loadSoundFontFile(path, &error)) {
+        QMessageBox::critical(this, QStringLiteral("No se pudo cargar el SoundFont"), error);
+        return;
+    }
+    const QString canonical = QFileInfo(path).canonicalFilePath();
+    m_project.edit(QStringLiteral("Cargar SoundFont"), [canonical, this](Song &s) {
+        s.soundFontPath = canonical;
+        sanitizeTracks(s, m_presets);
+        return true;
+    });
+    m_settings.setValue(QStringLiteral("lastSoundFontPath"), canonical);
+    statusBar()->showMessage(QStringLiteral("SoundFont cargado: %1 · %2 instrumentos")
+                                 .arg(QFileInfo(path).fileName()).arg(m_presets.size()), 4000);
+}
+
+// ---------- Project files ----------
+
+bool MainWindow::confirmDiscard()
+{
+    if (!m_project.isModified())
+        return true;
+    const auto answer = QMessageBox::question(
+        this, QStringLiteral("Cambios sin guardar"),
+        QStringLiteral("Hay cambios sin guardar. ¿Quieres guardarlos antes de continuar?"),
+        QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Save);
+    if (answer == QMessageBox::Cancel)
+        return false;
+    if (answer == QMessageBox::Save)
+        return saveProject(false);
+    return true;
+}
+
+void MainWindow::newProject()
+{
+    if (!confirmDiscard())
+        return;
+    m_transport.stop();
+    Song song = defaultSong();
+    song.soundFontPath = m_project.song().soundFontPath;
+    song.effects = m_project.song().effects;
+    song.volume = m_project.song().volume;
+    m_currentTrack = 0;
+    m_project.replace(song);
+    statusBar()->showMessage(QStringLiteral("Proyecto nuevo listo."), 2500);
+}
+
+bool MainWindow::openProjectFile(const QString &path)
+{
+    Song song;
+    QString sf2;
+    QString error;
+    if (!readProjectFile(path, song, sf2, error)) {
+        QMessageBox::critical(this, QStringLiteral("Proyecto no válido"), error);
+        return false;
+    }
+    m_transport.stop();
+
+    if (sf2.isEmpty())
+        sf2 = m_settings.value(QStringLiteral("lastSoundFontPath")).toString();
+    if (!sf2.isEmpty() && QFileInfo::exists(sf2) && loadSoundFontFile(sf2, &error)) {
+        song.soundFontPath = QFileInfo(sf2).canonicalFilePath();
+        sanitizeTracks(song, m_presets);
+    } else {
+        m_audio.unloadSoundFont();
+        m_presets.clear();
+        song.soundFontPath.clear();
+    }
+
+    m_currentTrack = 0;
+    m_project.replace(song, QFileInfo(path).absoluteFilePath());
+    m_settings.setValue(QStringLiteral("lastProjectPath"), path);
+    statusBar()->showMessage(QStringLiteral("Proyecto abierto: %1").arg(QFileInfo(path).fileName()), 4000);
+    return true;
+}
+
+void MainWindow::openProject()
+{
+    if (!confirmDiscard())
+        return;
+    const QString path = QFileDialog::getOpenFileName(
+        this, QStringLiteral("Abrir proyecto"), m_settings.value(QStringLiteral("lastProjectPath")).toString(),
+        QStringLiteral("Proyectos LCMS (*.lcms);;Proyectos antiguos (*.sonora);;Todos los archivos (*)"));
+    if (!path.isEmpty())
+        openProjectFile(path);
+}
+
+bool MainWindow::saveProject(bool saveAs)
+{
+    QString path = m_project.filePath();
+    if (path.isEmpty() || saveAs) {
+        const QString suggested = path.isEmpty() ? QStringLiteral("Mi canción.lcms") : path;
+        path = QFileDialog::getSaveFileName(this, QStringLiteral("Guardar proyecto"), suggested,
+                                            QStringLiteral("Lynds Corp Music Studio (*.lcms)"));
+        if (path.isEmpty())
+            return false;
+        if (!path.endsWith(QStringLiteral(".lcms"), Qt::CaseInsensitive))
+            path += QStringLiteral(".lcms");
+    }
+    QString error;
+    if (!writeProjectFile(path, m_project.song(), error)) {
+        QMessageBox::critical(this, QStringLiteral("Error al guardar"), error);
+        return false;
+    }
+    m_project.setFilePath(path);
+    m_project.markSaved();
+    m_settings.setValue(QStringLiteral("lastProjectPath"), path);
+    m_settings.setValue(QStringLiteral("lastSoundFontPath"), m_project.song().soundFontPath);
+    statusBar()->showMessage(QStringLiteral("Guardado: %1").arg(QFileInfo(path).fileName()), 3000);
+    return true;
+}
+
+// ---------- Export ----------
+
+void MainWindow::exportDialog()
+{
+    const QStringList filters = {
+        QStringLiteral("WAV PCM 16 bits (*.wav)"),
+        QStringLiteral("WAV PCM 24 bits (*.wav)"),
+        QStringLiteral("WAV Float 32 bits (*.wav)"),
+        QStringLiteral("FLAC sin pérdida (*.flac) · requiere FFmpeg"),
+        QStringLiteral("OGG Vorbis (*.ogg) · requiere FFmpeg"),
+        QStringLiteral("MP3 (*.mp3) · requiere FFmpeg"),
+        QStringLiteral("MIDI estándar (*.mid *.midi)"),
+        QStringLiteral("Lista de notas CSV (*.csv)"),
+    };
+    const QString base = QFileInfo(m_project.filePath().isEmpty() ? QStringLiteral("Mi canción.lcms")
+                                                                   : m_project.filePath()).completeBaseName();
+    QString selected;
+    QString path = QFileDialog::getSaveFileName(this, QStringLiteral("Exportar"), base + QStringLiteral(".wav"),
+                                                filters.join(QStringLiteral(";;")), &selected);
+    if (path.isEmpty())
+        return;
+
+    const int kind = filters.indexOf(selected);
+    const Song &song = m_project.song();
+    QString error;
+    bool ok = false;
+
+    if (kind == 6) {
+        if (!path.endsWith(QStringLiteral(".mid"), Qt::CaseInsensitive) && !path.endsWith(QStringLiteral(".midi"), Qt::CaseInsensitive))
+            path += QStringLiteral(".mid");
+        ok = exportMidi(song, path, error);
+    } else if (kind == 7) {
+        if (!path.endsWith(QStringLiteral(".csv"), Qt::CaseInsensitive))
+            path += QStringLiteral(".csv");
+        ok = exportNotesCsv(song, m_presets, path, error);
+    } else if (!m_audio.hasSoundFont()) {
+        QMessageBox::information(this, QStringLiteral("Falta el SoundFont"),
+                                 QStringLiteral("Carga un SoundFont para exportar audio. MIDI y CSV no lo necesitan."));
+        return;
+    } else if (kind < 3) {
+        if (!path.endsWith(QStringLiteral(".wav"), Qt::CaseInsensitive))
+            path += QStringLiteral(".wav");
+        const WavDepth depth = kind == 0 ? WavDepth::Pcm16 : (kind == 1 ? WavDepth::Pcm24 : WavDepth::Float32);
+        QApplication::setOverrideCursor(Qt::WaitCursor);
+        ok = renderWav(song, song.soundFontPath, path, depth, error);
+        QApplication::restoreOverrideCursor();
+    } else {
+        const QString codec = kind == 3 ? QStringLiteral("flac") : (kind == 4 ? QStringLiteral("ogg") : QStringLiteral("mp3"));
+        QApplication::setOverrideCursor(Qt::WaitCursor);
+        ok = exportCompressed(song, song.soundFontPath, path, codec, error);
+        QApplication::restoreOverrideCursor();
+    }
+
+    if (!ok) {
+        QMessageBox::critical(this, QStringLiteral("No se pudo exportar"), error);
+        return;
+    }
+    statusBar()->showMessage(QStringLiteral("Exportado: %1").arg(QFileInfo(path).fileName()), 5000);
+}
+
+// ---------- Tracks ----------
+
+void MainWindow::addTrack()
+{
+    if (static_cast<int>(m_project.song().tracks.size()) >= kMaxTracks) {
+        QMessageBox::information(this, QStringLiteral("Límite de pistas"),
+                                 QStringLiteral("Este proyecto admite hasta 15 pistas."));
+        return;
+    }
+    m_currentTrack = static_cast<int>(m_project.song().tracks.size());
+    m_project.edit(QStringLiteral("Añadir pista"), [this](Song &s) {
+        Track t;
+        t.name = QStringLiteral("Pista %1").arg(s.tracks.size() + 1);
+        t.color = trackColor(s.tracks.size());
+        if (!m_presets.empty()) {
+            t.bank = m_presets.front().bank;
+            t.preset = m_presets.front().preset;
+        }
+        s.tracks.push_back(t);
+        return true;
+    });
+}
+
+void MainWindow::duplicateTrack()
+{
+    const auto &tracks = m_project.song().tracks;
+    if (m_currentTrack < 0 || m_currentTrack >= static_cast<int>(tracks.size()))
+        return;
+    if (static_cast<int>(tracks.size()) >= kMaxTracks)
+        return;
+    const int src = m_currentTrack;
+    m_currentTrack = static_cast<int>(tracks.size());
+    m_project.edit(QStringLiteral("Duplicar pista"), [src](Song &s) {
+        Track copy = s.tracks[static_cast<std::size_t>(src)];
+        copy.name += QStringLiteral(" (copia)");
+        copy.color = trackColor(s.tracks.size());
+        copy.muted = false;
+        copy.solo = false;
+        s.tracks.push_back(copy);
+        return true;
+    });
+}
+
+void MainWindow::removeTrack()
+{
+    const auto &tracks = m_project.song().tracks;
+    const int index = m_currentTrack;
+    if (index < 0 || index >= static_cast<int>(tracks.size()))
+        return;
+    if (tracks.size() == 1) {
+        QMessageBox::information(this, QStringLiteral("Necesitas una pista"),
+                                 QStringLiteral("El proyecto debe conservar al menos una pista."));
+        return;
+    }
+    const Track &t = tracks[static_cast<std::size_t>(index)];
+    const auto answer = QMessageBox::question(
+        this, QStringLiteral("Borrar pista"),
+        QStringLiteral("¿Borrar la pista «%1» con sus %2 notas?").arg(t.name).arg(t.notes.size()));
+    if (answer != QMessageBox::Yes)
+        return;
+
+    m_currentTrack = std::max(0, index - 1);
+    m_project.edit(QStringLiteral("Borrar pista"), [index](Song &s) {
+        s.tracks.erase(s.tracks.begin() + index);
+        return true;
+    });
+}
+
+void MainWindow::renameTrack()
+{
+    const auto &tracks = m_project.song().tracks;
+    if (m_currentTrack < 0 || m_currentTrack >= static_cast<int>(tracks.size()))
+        return;
+    bool ok = false;
+    const QString current = tracks[static_cast<std::size_t>(m_currentTrack)].name;
+    const QString name = QInputDialog::getText(this, QStringLiteral("Renombrar pista"),
+                                               QStringLiteral("Nuevo nombre:"), QLineEdit::Normal, current, &ok).trimmed();
+    if (!ok || name.isEmpty() || name == current)
+        return;
+    const int index = m_currentTrack;
+    m_project.edit(QStringLiteral("Renombrar pista"), [index, name](Song &s) {
+        s.tracks[static_cast<std::size_t>(index)].name = name;
+        return true;
+    });
+}
+
+void MainWindow::chooseInstrument()
+{
+    if (m_presets.empty()) {
+        QMessageBox::information(this, QStringLiteral("Carga un SoundFont"),
+                                 QStringLiteral("Abre primero un archivo .sf2 para explorar sus instrumentos."));
+        return;
+    }
+    int bank = 0;
+    int preset = 0;
+    if (!choosePreset(this, m_audio, m_presets, bank, preset))
+        return;
+    const int index = m_currentTrack;
+    m_project.edit(QStringLiteral("Cambiar instrumento"), [index, bank, preset](Song &s) {
+        Track &t = s.tracks[static_cast<std::size_t>(index)];
+        if (t.bank == bank && t.preset == preset)
+            return false;
+        t.bank = bank;
+        t.preset = preset;
+        return true;
+    });
+}
+
+void MainWindow::randomInstrument()
+{
+    if (m_presets.empty()) {
+        chooseInstrument();
+        return;
+    }
+    const auto &p = m_presets[static_cast<std::size_t>(QRandomGenerator::global()->bounded(static_cast<int>(m_presets.size())))];
+    const int index = m_currentTrack;
+    const int bank = p.bank;
+    const int preset = p.preset;
+    m_project.edit(QStringLiteral("Instrumento aleatorio"), [index, bank, preset](Song &s) {
+        Track &t = s.tracks[static_cast<std::size_t>(index)];
+        t.bank = bank;
+        t.preset = preset;
+        return true;
+    });
+}
+
+void MainWindow::onTempoChanged(int value)
+{
+    if (static_cast<int>(std::lround(m_project.song().bpm)) == value)
+        return;
+    const double beatNow = m_transport.position();
+    m_project.edit(QStringLiteral("Cambiar tempo"), [value](Song &s) {
+        s.bpm = value;
+        return true;
+    });
+    m_transport.rebase(beatNow);
+}
+
+}  // namespace lcms
