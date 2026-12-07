@@ -7,6 +7,9 @@
 #include <QWidget>
 
 #include <algorithm>
+#include <set>
+#include <utility>
+#include <vector>
 
 namespace lcms {
 
@@ -20,6 +23,7 @@ public:
     void setTrack(int index);
     int trackIndex() const { return m_track; }
     int selectedNote() const { return m_selected; }
+    const std::set<int> &selectedNotes() const { return m_selectedNotes; }
     void setSelectedNote(int index);
     void setSnap(double beats) { m_snap = std::max(0.0625, beats); update(); }
     void setPlayhead(double beat) { m_playhead = beat; update(); }
@@ -59,16 +63,20 @@ private:
     double snapped(double beat) const;
     int pitchAt(int y) const;
     void updateExtent();
+    void setSelection(std::set<int> indices, int primary = -1);
+    void toggleNoteSelection(int index);
 
     Project &m_project;
     int m_track = 0;
     int m_selected = -1;
+    std::set<int> m_selectedNotes;
     double m_snap = 0.25;
     double m_playhead = 0.0;
     double m_bpm = 110.0;
     Drag m_drag = Drag::None;
     QPoint m_pressPos;
     Note m_origin;
+    std::vector<std::pair<int, Note>> m_dragOrigins;
     bool m_changed = false;
 };
 

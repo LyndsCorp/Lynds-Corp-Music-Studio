@@ -26,19 +26,24 @@ FluidR3_GM.sf2
 - Explorador de presets con búsqueda por nombre, banco o número de programa.
 - Vista de banco y programa para cada instrumento.
 - Teclado virtual para probar un preset antes de aplicarlo a una pista.
-- Botón para asignar un instrumento aleatorio a la pista actual.
+- Botón para asignar un instrumento aleatorio a las pistas seleccionadas.
+- Favoritos y etiquetas personalizadas para organizar los presets; se pueden filtrar y buscar por etiqueta.
 - El programa recuerda el último SoundFont abierto y trata de cargarlo automáticamente al iniciar.
 - Al abrir un proyecto, LCMS intenta localizar el SoundFont usando primero una ruta relativa al proyecto y después la ruta absoluta guardada.
 
 ### 🎼 Composición
 
 - Hasta 15 pistas independientes.
+- Selección múltiple de pistas con `Ctrl` + click (también admite rangos con `Shift`).
+- Menú contextual con click derecho para cambiar instrumento, aleatorizar, renombrar, duplicar, silenciar, usar Solo o eliminar pistas.
+- Al cambiar de pista con Solo activo, el Solo se desplaza a la pista enfocada.
 - Instrumento, nombre, color y notas independientes por pista.
 - Piano roll con rango de notas Do2–Do7.
-- Crear notas arrastrando, moverlas, cambiar su duración y borrarlas con click derecho.
+- Selección múltiple de notas con `Ctrl` + click; otro `Ctrl` + click quita una nota de la selección.
+- Arrastrar una nota seleccionada mueve el grupo completo; también se puede cambiar la duración del grupo desde un borde.
+- Duplicar, borrar, silenciar, cuantizar y cambiar la velocidad de todas las notas seleccionadas.
+- Menú contextual con click derecho para operar sobre una nota o sobre el grupo seleccionado.
 - Ajuste de cuadrícula a negras, corcheas y semicorcheas.
-- Duplicar y cuantizar notas.
-- Editar la velocidad MIDI de la nota seleccionada.
 - Tempo de 30 a 300 BPM y reproducción en bucle.
 
 ### 🎚️ Mezclador y efectos
@@ -56,7 +61,8 @@ FluidR3_GM.sf2
 - Guardar y abrir proyectos `.lcms`.
 - Guardado atómico de proyectos para reducir el riesgo de archivos incompletos.
 - Compatibilidad de lectura con proyectos antiguos `.sonora` de la primera versión.
-- Persistencia de sesión: recuerda el último proyecto, el SoundFont y el tamaño/estado de la ventana.
+- Persistencia de sesión: recuerda el último proyecto, el SoundFont, el tamaño/estado de la ventana, el tema y el catálogo de favoritos/etiquetas.
+- Tema claro y oscuro.
 
 ## Dependencias en Debian / Ubuntu / LyndsOS
 
@@ -102,6 +108,13 @@ Ejecutar:
 | `Ctrl + S` | Guardar proyecto |
 | `Ctrl + Shift + S` | Guardar como |
 | `Ctrl + E` | Exportar WAV |
+| `Ctrl + D` | Duplicar las notas seleccionadas del piano roll |
+| `Supr` / `Retroceso` | Borrar las notas seleccionadas |
+| `M` | Silenciar / activar las notas seleccionadas |
+
+## Configuración de usuario
+
+Las preferencias de Lynds Corp Music Studio se guardan en `~/.config/LyndsCorp`, dentro de la sección `[Lynds Corp Music Studio]`. El archivo se comparte con las demás aplicaciones de Lynds Corp, por lo que las secciones de otros programas se conservan. Se almacenan ahí el tema, la geometría de ventana, la última sesión, los favoritos y las etiquetas de instrumentos.
 
 ## Persistencia del SoundFont
 

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 
+#include <QAbstractItemView>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDoubleSpinBox>
@@ -13,6 +14,10 @@
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QInputDialog>
+#include <QSettings>
+#include <QStringList>
+#include <QVariantMap>
 #include <QLocale>
 #include <QLineEdit>
 #include <QListWidget>
@@ -42,23 +47,36 @@ QSlider *addSlider(QFormLayout *form, const QString &label, int lo, int hi, int 
 }  // namespace
 
 bool choosePreset(QWidget *parent, AudioEngine &audio, const std::vector<PresetInfo> &presets,
-                  int &bank, int &preset)
+                  QSettings &settings, int &bank, int &preset)
 {
     QDialog dlg(parent);
     dlg.setWindowTitle(QStringLiteral("Explorador de instrumentos"));
-    dlg.resize(760, 620);
+    dlg.resize(780, 660);
     auto *layout = new QVBoxLayout(&dlg);
 
+    auto *filterRow = new QHBoxLayout;
     auto *search = new QLineEdit;
-    search->setPlaceholderText(QStringLiteral("Buscar por nombre, banco o programa…"));
-    layout->addWidget(search);
+    search->setPlaceholderText(QStringLiteral("Buscar por instrumento, banco, programa o etiqueta…"));
+    auto *favoritesOnly = new QCheckBox(QStringLiteral("Solo favoritos"));
+    filterRow->addWidget(search, 1);
+    filterRow->addWidget(favoritesOnly);
+    layout->addLayout(filterRow);
 
     auto *list = new QListWidget;
+    list->setSelectionMode(QAbstractItemView::SingleSelection);
     layout->addWidget(list, 1);
 
     auto *selectedLabel = new QLabel(QStringLiteral("Selecciona un instrumento para escucharlo."));
     selectedLabel->setObjectName(QStringLiteral("sectionTitle"));
     layout->addWidget(selectedLabel);
+
+    auto *catalogActions = new QHBoxLayout;
+    auto *favoriteButton = new QPushButton(QStringLiteral("☆ Añadir a favoritos"));
+    auto *tagsButton = new QPushButton(QStringLiteral("Editar etiquetas…"));
+    catalogActions->addWidget(favoriteButton);
+    catalogActions->addWidget(tagsButton);
+    catalogActions->addStretch();
+    layout->addLayout(catalogActions);
 
     auto *keys = new QHBoxLayout;
     const int pitches[] = {60, 62, 64, 65, 67, 69, 71, 72};
@@ -76,31 +94,126 @@ bool choosePreset(QWidget *parent, AudioEngine &audio, const std::vector<PresetI
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     layout->addWidget(buttons);
 
+    QStringList favoriteIds = settings.value(QStringLiteral("favoriteInstruments")).toStringList();
+    QVariantMap tagMap = settings.value(QStringLiteral("instrumentTags")).toMap();
+    const auto presetId = [](const PresetInfo &p) {
+        return QStringLiteral("%1:%2").arg(p.bank).arg(p.preset);
+    };
+    auto selectedIndex = [&]() -> int {
+        if (!list->currentItem())
+            return -1;
+        return list->currentItem()->data(Qt::UserRole).toInt();
+    };
+    auto updateCatalogButtons = [&] {
+        const int index = selectedIndex();
+        if (index < 0 || index >= static_cast<int>(presets.size())) {
+            favoriteButton->setEnabled(false);
+            tagsButton->setEnabled(false);
+            favoriteButton->setText(QStringLiteral("☆ Añadir a favoritos"));
+            return;
+        }
+        const QString id = presetId(presets[static_cast<std::size_t>(index)]);
+        const bool favorite = favoriteIds.contains(id);
+        favoriteButton->setEnabled(true);
+        tagsButton->setEnabled(true);
+        favoriteButton->setText(favorite ? QStringLiteral("★ Quitar de favoritos")
+                                         : QStringLiteral("☆ Añadir a favoritos"));
+    };
+
     auto refill = [&] {
+        const int previous = selectedIndex();
         list->clear();
         const QString needle = search->text().trimmed().toCaseFolded();
         for (std::size_t i = 0; i < presets.size(); ++i) {
             const PresetInfo &p = presets[i];
-            const QString label = QStringLiteral("%1   ·   Banco %2   ·   Programa %3").arg(p.name).arg(p.bank).arg(p.preset);
-            if (!needle.isEmpty() && !label.toCaseFolded().contains(needle))
+            const QString id = presetId(p);
+            const QStringList tags = tagMap.value(id).toStringList();
+            const bool favorite = favoriteIds.contains(id);
+            if (favoritesOnly->isChecked() && !favorite)
                 continue;
+
+            const QString tagText = tags.join(QStringLiteral(", "));
+            const QString searchText = QStringLiteral("%1 %2 %3 %4")
+                                           .arg(p.name).arg(p.bank).arg(p.preset).arg(tagText).toCaseFolded();
+            if (!needle.isEmpty() && !searchText.contains(needle))
+                continue;
+
+            QString label = favorite ? QStringLiteral("★ ") : QString();
+            label += QStringLiteral("%1   ·   Banco %2   ·   Programa %3").arg(p.name).arg(p.bank).arg(p.preset);
+            if (!tagText.isEmpty())
+                label += QStringLiteral("   ·   [%1]").arg(tagText);
             auto *item = new QListWidgetItem(label, list);
             item->setData(Qt::UserRole, static_cast<int>(i));
+            if (static_cast<int>(i) == previous)
+                list->setCurrentItem(item);
         }
-        if (list->count() > 0)
+        if (!list->currentItem() && list->count() > 0)
             list->setCurrentRow(0);
+        updateCatalogButtons();
     };
 
     QObject::connect(search, &QLineEdit::textChanged, &dlg, [&](const QString &) { refill(); });
+    QObject::connect(favoritesOnly, &QCheckBox::toggled, &dlg, [&](bool) { refill(); });
     QObject::connect(list, &QListWidget::currentRowChanged, &dlg, [&](int row) {
-        if (row < 0 || !list->currentItem())
+        if (row < 0 || !list->currentItem()) {
+            selectedLabel->setText(QStringLiteral("Selecciona un instrumento para escucharlo."));
+            updateCatalogButtons();
             return;
-        const auto index = static_cast<std::size_t>(list->currentItem()->data(Qt::UserRole).toInt());
-        const PresetInfo &p = presets[index];
-        selectedLabel->setText(QStringLiteral("%1 · Banco %2 · Programa %3").arg(p.name).arg(p.bank).arg(p.preset));
+        }
+        const int index = selectedIndex();
+        if (index < 0 || index >= static_cast<int>(presets.size()))
+            return;
+        const PresetInfo &p = presets[static_cast<std::size_t>(index)];
+        selectedLabel->setText(QStringLiteral("%1 · Banco %2 · Programa %3")
+                                   .arg(p.name).arg(p.bank).arg(p.preset));
         audio.selectProgram(kPreviewChannel, p.bank, p.preset);
         audio.allSoundsOff(kPreviewChannel);
+        updateCatalogButtons();
     });
+
+    QObject::connect(favoriteButton, &QPushButton::clicked, &dlg, [&] {
+        const int index = selectedIndex();
+        if (index < 0 || index >= static_cast<int>(presets.size()))
+            return;
+        const QString id = presetId(presets[static_cast<std::size_t>(index)]);
+        if (favoriteIds.contains(id))
+            favoriteIds.removeAll(id);
+        else
+            favoriteIds.append(id);
+        settings.setValue(QStringLiteral("favoriteInstruments"), favoriteIds);
+        settings.sync();
+        refill();
+    });
+
+    QObject::connect(tagsButton, &QPushButton::clicked, &dlg, [&] {
+        const int index = selectedIndex();
+        if (index < 0 || index >= static_cast<int>(presets.size()))
+            return;
+        const PresetInfo &p = presets[static_cast<std::size_t>(index)];
+        const QString id = presetId(p);
+        const QString current = tagMap.value(id).toStringList().join(QStringLiteral(", "));
+        bool ok = false;
+        const QString value = QInputDialog::getText(
+            &dlg, QStringLiteral("Etiquetas del instrumento"),
+            QStringLiteral("Etiquetas separadas por comas (por ejemplo: cálido, bajo, cine):"),
+            QLineEdit::Normal, current, &ok);
+        if (!ok)
+            return;
+        QStringList tags;
+        for (const QString &part : value.split(QLatin1Char(','), Qt::SkipEmptyParts)) {
+            const QString tag = part.trimmed();
+            if (!tag.isEmpty() && !tags.contains(tag, Qt::CaseInsensitive))
+                tags.append(tag);
+        }
+        if (tags.isEmpty())
+            tagMap.remove(id);
+        else
+            tagMap.insert(id, tags);
+        settings.setValue(QStringLiteral("instrumentTags"), QVariant::fromValue(tagMap));
+        settings.sync();
+        refill();
+    });
+
     QObject::connect(list, &QListWidget::itemDoubleClicked, &dlg, [&dlg] { dlg.accept(); });
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
@@ -108,11 +221,11 @@ bool choosePreset(QWidget *parent, AudioEngine &audio, const std::vector<PresetI
     refill();
     const bool accepted = dlg.exec() == QDialog::Accepted;
     audio.allSoundsOff(kPreviewChannel);
-    if (!accepted || !list->currentItem())
+    if (!accepted || selectedIndex() < 0)
         return false;
-    const auto index = static_cast<std::size_t>(list->currentItem()->data(Qt::UserRole).toInt());
-    bank = presets[index].bank;
-    preset = presets[index].preset;
+    const PresetInfo &chosen = presets[static_cast<std::size_t>(selectedIndex())];
+    bank = chosen.bank;
+    preset = chosen.preset;
     return true;
 }
 

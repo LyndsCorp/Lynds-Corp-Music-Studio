@@ -5,6 +5,7 @@
 #include "model/project.h"
 
 #include <QMainWindow>
+#include <QPoint>
 #include <QSettings>
 
 #include <vector>
@@ -48,6 +49,8 @@ private:
 
     int currentTrack() const { return m_currentTrack; }
     void selectTrack(int row);
+    std::vector<int> selectedTrackIndices() const;
+    void showTrackContextMenu(const QPoint &position);
     void togglePlayback();
 
     bool loadSoundFontFile(const QString &path, QString *error);
@@ -106,6 +109,7 @@ private:
     QCheckBox *m_loop = nullptr;
     QCheckBox *m_trackMute = nullptr;
     QCheckBox *m_trackSolo = nullptr;
+    QCheckBox *m_lightMode = nullptr;
     QComboBox *m_snap = nullptr;
     PianoRoll *m_roll = nullptr;
     MixerView *m_mixer = nullptr;

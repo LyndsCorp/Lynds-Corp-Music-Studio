@@ -8,6 +8,7 @@
 #include "ui/theme.h"
 
 #include <QAction>
+#include <QAbstractItemView>
 #include <QApplication>
 #include <QFont>
 #include <QLineEdit>
@@ -15,12 +16,15 @@
 #include <QScrollArea>
 #include <QCheckBox>
 #include <QCloseEvent>
+#include <QDir>
 #include <QComboBox>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QInputDialog>
+#include <QItemSelectionModel>
+#include <QPoint>
 #include <QKeyEvent>
 #include <QKeySequence>
 #include <QLabel>
@@ -34,11 +38,14 @@
 #include <QSplitter>
 #include <QStandardPaths>
 #include <QStatusBar>
+#include <QSettings>
+#include <QStringList>
 #include <QTabWidget>
 #include <QVBoxLayout>
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace lcms {
 
@@ -74,8 +81,12 @@ void sanitizeTracks(Song &song, const std::vector<PresetInfo> &presets)
 
 MainWindow::MainWindow()
     : m_transport(m_audio, m_project, this),
-      m_settings(QStringLiteral("Lynds Corp"), QStringLiteral("Lynds Corp Music Studio"))
+      m_settings(QDir::homePath() + QStringLiteral("/.config/LyndsCorp"), QSettings::IniFormat)
 {
+    QDir().mkpath(QDir::homePath() + QStringLiteral("/.config"));
+    m_settings.setFallbacksEnabled(false);
+    m_settings.beginGroup(QStringLiteral("Lynds Corp Music Studio"));
+
     setWindowTitle(QStringLiteral("Lynds Corp Music Studio"));
     resize(1450, 920);
     setMinimumSize(1080, 720);
@@ -89,6 +100,12 @@ MainWindow::MainWindow()
     const QByteArray geometry = m_settings.value(QStringLiteral("windowGeometry")).toByteArray();
     if (!geometry.isEmpty())
         restoreGeometry(geometry);
+
+    const bool lightTheme = m_settings.value(QStringLiteral("lightTheme"), false).toBool();
+    m_lightMode->blockSignals(true);
+    m_lightMode->setChecked(lightTheme);
+    m_lightMode->blockSignals(false);
+    setStyleSheet(studioStyleSheet(lightTheme));
 
     restoreLastSession();
     refreshAll();
@@ -107,6 +124,7 @@ void MainWindow::closeEvent(QCloseEvent *event)
     }
     m_transport.stop();
     m_settings.setValue(QStringLiteral("windowGeometry"), saveGeometry());
+    m_settings.sync();
     QMainWindow::closeEvent(event);
 }
 
@@ -171,6 +189,14 @@ void MainWindow::buildUi()
                        static_cast<QWidget *>(saveBtn), static_cast<QWidget *>(saveAsBtn), static_cast<QWidget *>(undoBtn),
                        static_cast<QWidget *>(redoBtn), static_cast<QWidget *>(exportBtn)})
         header->addWidget(w);
+    m_lightMode = new QCheckBox(QStringLiteral("Modo claro"));
+    m_lightMode->setToolTip(QStringLiteral("Cambiar entre tema claro y oscuro"));
+    header->addWidget(m_lightMode);
+    connect(m_lightMode, &QCheckBox::toggled, this, [this](bool light) {
+        setStyleSheet(studioStyleSheet(light));
+        m_settings.setValue(QStringLiteral("lightTheme"), light);
+        m_settings.sync();
+    });
     root->addLayout(header);
 
     connect(newBtn, &QPushButton::clicked, this, [this] { newProject(); });
@@ -314,9 +340,14 @@ void MainWindow::buildUi()
 
     m_trackList = new QListWidget;
     m_trackList->setMinimumHeight(170);
+    m_trackList->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    m_trackList->setContextMenuPolicy(Qt::CustomContextMenu);
+    m_trackList->setToolTip(QStringLiteral("Ctrl + click para seleccionar varias pistas. Click derecho para ver acciones."));
     m_trackList->installEventFilter(this);
     sideLayout->addWidget(m_trackList, 1);
     connect(m_trackList, &QListWidget::currentRowChanged, this, [this](int row) { selectTrack(row); });
+    connect(m_trackList, &QListWidget::customContextMenuRequested, this,
+            [this](const QPoint &position) { showTrackContextMenu(position); });
 
     auto *trackButtons = new QHBoxLayout;
     auto *addBtn = makeButton(QStringLiteral("Añadir"), "primary");
@@ -358,11 +389,33 @@ void MainWindow::buildUi()
     flags->addWidget(m_trackSolo);
     trackLayout->addLayout(flags);
     connect(m_trackMute, &QCheckBox::toggled, this, [this](bool on) {
-        setTrackField(m_project, m_currentTrack, &Track::muted, on,
-                      on ? QStringLiteral("Silenciar pista") : QStringLiteral("Activar pista"));
+        const std::vector<int> indices = selectedTrackIndices();
+        m_project.edit(on ? QStringLiteral("Silenciar pistas") : QStringLiteral("Activar pistas"),
+                       [indices, on](Song &song) {
+            bool changed = false;
+            for (int index : indices) {
+                if (index >= 0 && index < static_cast<int>(song.tracks.size()) &&
+                    song.tracks[static_cast<std::size_t>(index)].muted != on) {
+                    song.tracks[static_cast<std::size_t>(index)].muted = on;
+                    changed = true;
+                }
+            }
+            return changed;
+        });
     });
     connect(m_trackSolo, &QCheckBox::toggled, this, [this](bool on) {
-        setTrackField(m_project, m_currentTrack, &Track::solo, on, QStringLiteral("Solo"));
+        const std::vector<int> indices = selectedTrackIndices();
+        m_project.edit(QStringLiteral("Solo de pistas"), [indices, on](Song &song) {
+            bool changed = false;
+            for (int index : indices) {
+                if (index >= 0 && index < static_cast<int>(song.tracks.size()) &&
+                    song.tracks[static_cast<std::size_t>(index)].solo != on) {
+                    song.tracks[static_cast<std::size_t>(index)].solo = on;
+                    changed = true;
+                }
+            }
+            return changed;
+        });
     });
     sideLayout->addWidget(trackBox);
 
@@ -511,17 +564,40 @@ void MainWindow::refreshTrackList()
     const Song &song = m_project.song();
     m_currentTrack = std::clamp(m_currentTrack, 0, std::max(0, static_cast<int>(song.tracks.size()) - 1));
 
+    std::vector<int> previouslySelected;
+    for (QListWidgetItem *item : m_trackList->selectedItems())
+        previouslySelected.push_back(m_trackList->row(item));
+
     m_trackList->blockSignals(true);
-    m_trackList->clear();
+    const bool rebuildItems = m_trackList->count() != static_cast<int>(song.tracks.size());
+    if (rebuildItems)
+        m_trackList->clear();
+
     for (std::size_t i = 0; i < song.tracks.size(); ++i) {
         const Track &t = song.tracks[i];
         QString flags;
-        if (t.muted) flags += QStringLiteral(" ");
-        if (t.solo) flags += QStringLiteral(" ");
-        auto *item = new QListWidgetItem(QStringLiteral(" %1%2").arg(t.name, flags), m_trackList);
+        if (t.muted)
+            flags += QStringLiteral("  ·  Mute");
+        if (t.solo)
+            flags += QStringLiteral("  ·  Solo");
+        const QString label = QStringLiteral("%1%2").arg(t.name, flags);
+        QListWidgetItem *item = rebuildItems
+            ? new QListWidgetItem(label, m_trackList)
+            : m_trackList->item(static_cast<int>(i));
+        if (!rebuildItems)
+            item->setText(label);
         item->setForeground(t.color);
     }
-    m_trackList->setCurrentRow(song.tracks.empty() ? -1 : m_currentTrack);
+
+    m_trackList->setCurrentRow(song.tracks.empty() ? -1 : m_currentTrack, QItemSelectionModel::NoUpdate);
+    if (rebuildItems) {
+        for (int row : previouslySelected) {
+            if (row >= 0 && row < m_trackList->count())
+                m_trackList->item(row)->setSelected(true);
+        }
+    }
+    if (m_trackList->selectedItems().empty() && m_currentTrack >= 0 && m_currentTrack < m_trackList->count())
+        m_trackList->item(m_currentTrack)->setSelected(true);
     m_trackList->blockSignals(false);
 
     if (m_roll->trackIndex() != m_currentTrack)
@@ -564,22 +640,33 @@ void MainWindow::updateNotePanel()
     const Song &song = m_project.song();
     const int ti = m_currentTrack;
     const int si = m_roll->selectedNote();
+    const int selectedCount = static_cast<int>(m_roll->selectedNotes().size());
     const bool valid = ti >= 0 && ti < static_cast<int>(song.tracks.size()) && si >= 0 &&
-                       si < static_cast<int>(song.tracks[static_cast<std::size_t>(ti)].notes.size());
+                       si < static_cast<int>(song.tracks[static_cast<std::size_t>(ti)].notes.size()) &&
+                       selectedCount > 0;
 
     if (!valid) {
         m_noteInfo->setText(QStringLiteral("Ninguna nota seleccionada"));
     } else {
         const Note &n = song.tracks[static_cast<std::size_t>(ti)].notes[static_cast<std::size_t>(si)];
-        m_noteInfo->setText(QStringLiteral("%1%2 · inicio %3 s · duración %4 s")
-                                .arg(pitchName(n.pitch))
-                                .arg(n.muted ? QStringLiteral(" (silenciada)") : QString())
-                                .arg(beatsToSeconds(n.start, song.bpm), 0, 'f', 2)
-                                .arg(beatsToSeconds(n.length, song.bpm), 0, 'f', 2));
+        if (selectedCount > 1) {
+            m_noteInfo->setText(QStringLiteral("%1 notas seleccionadas · edición en grupo")
+                                    .arg(selectedCount));
+        } else {
+            m_noteInfo->setText(QStringLiteral("%1%2 · inicio %3 s · duración %4 s")
+                                    .arg(pitchName(n.pitch))
+                                    .arg(n.muted ? QStringLiteral(" (silenciada)") : QString())
+                                    .arg(beatsToSeconds(n.start, song.bpm), 0, 'f', 2)
+                                    .arg(beatsToSeconds(n.length, song.bpm), 0, 'f', 2));
+        }
         m_velocity->blockSignals(true);
         m_velocity->setValue(n.velocity);
         m_velocity->blockSignals(false);
-        m_muteNoteButton->setText(n.muted ? QStringLiteral("Activar nota") : QStringLiteral("Silenciar nota"));
+        if (selectedCount > 1) {
+            m_muteNoteButton->setText(n.muted ? QStringLiteral("Activar notas") : QStringLiteral("Silenciar notas"));
+        } else {
+            m_muteNoteButton->setText(n.muted ? QStringLiteral("Activar nota") : QStringLiteral("Silenciar nota"));
+        }
     }
     m_velocity->setEnabled(valid);
     m_muteNoteButton->setEnabled(valid);
@@ -644,11 +731,129 @@ void MainWindow::updateTitle()
 
 void MainWindow::selectTrack(int row)
 {
-    if (row < 0 || (row == m_currentTrack && m_roll->trackIndex() == row))
+    const int count = static_cast<int>(m_project.song().tracks.size());
+    if (row < 0 || row >= count || row == m_currentTrack)
         return;
+
     m_currentTrack = row;
-    m_roll->setTrack(row);
-    updateTrackPanel();
+    if (m_trackList && m_trackList->currentRow() != row)
+        m_trackList->setCurrentRow(row, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    if (m_roll->trackIndex() != row)
+        m_roll->setTrack(row);
+
+    // Cuando hay un Solo activo, al cambiar la pista enfocada el Solo se desplaza a esa pista.
+    const auto &tracks = m_project.song().tracks;
+    const bool anySolo = std::any_of(tracks.begin(), tracks.end(), [](const Track &track) { return track.solo; });
+    if (anySolo) {
+        m_project.edit(QStringLiteral("Mover Solo a la pista seleccionada"), [row](Song &song) {
+            bool changed = false;
+            for (int i = 0; i < static_cast<int>(song.tracks.size()); ++i) {
+                const bool shouldSolo = i == row;
+                Track &track = song.tracks[static_cast<std::size_t>(i)];
+                if (track.solo != shouldSolo) {
+                    track.solo = shouldSolo;
+                    changed = true;
+                }
+            }
+            return changed;
+        });
+    } else {
+        updateTrackPanel();
+    }
+}
+
+std::vector<int> MainWindow::selectedTrackIndices() const
+{
+    std::vector<int> indices;
+    if (m_trackList) {
+        for (QListWidgetItem *item : m_trackList->selectedItems())
+            indices.push_back(m_trackList->row(item));
+    }
+    if (indices.empty() && m_currentTrack >= 0 &&
+        m_currentTrack < static_cast<int>(m_project.song().tracks.size()))
+        indices.push_back(m_currentTrack);
+    std::sort(indices.begin(), indices.end());
+    indices.erase(std::unique(indices.begin(), indices.end()), indices.end());
+    return indices;
+}
+
+void MainWindow::showTrackContextMenu(const QPoint &position)
+{
+    QListWidgetItem *item = m_trackList->itemAt(position);
+    if (!item)
+        return;
+
+    if (!item->isSelected()) {
+        m_trackList->clearSelection();
+        m_trackList->setCurrentItem(item, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    } else {
+        m_trackList->setCurrentItem(item, QItemSelectionModel::NoUpdate);
+    }
+
+    const std::vector<int> indices = selectedTrackIndices();
+    if (indices.empty())
+        return;
+    const int current = m_currentTrack;
+    const Song &song = m_project.song();
+    if (current < 0 || current >= static_cast<int>(song.tracks.size()))
+        return;
+    const Track &track = song.tracks[static_cast<std::size_t>(current)];
+
+    QMenu menu(this);
+    QAction *changeInstrument = menu.addAction(QStringLiteral("Cambiar instrumento…"));
+    QAction *randomize = menu.addAction(QStringLiteral("Instrumento aleatorio"));
+    menu.addSeparator();
+    QAction *rename = menu.addAction(QStringLiteral("Renombrar pista…"));
+    QAction *duplicate = menu.addAction(QStringLiteral("Duplicar selección"));
+    QAction *mute = menu.addAction(track.muted ? QStringLiteral("Activar selección")
+                                               : QStringLiteral("Silenciar selección"));
+    QAction *solo = menu.addAction(track.solo ? QStringLiteral("Desactivar Solo de selección")
+                                              : QStringLiteral("Activar Solo de selección"));
+    menu.addSeparator();
+    QAction *remove = menu.addAction(QStringLiteral("Eliminar selección"));
+
+    QAction *chosen = menu.exec(m_trackList->mapToGlobal(position));
+    if (chosen == changeInstrument)
+        chooseInstrument();
+    else if (chosen == randomize)
+        randomInstrument();
+    else if (chosen == rename)
+        renameTrack();
+    else if (chosen == duplicate)
+        duplicateTrack();
+    else if (chosen == mute) {
+        const bool value = !track.muted;
+        m_project.edit(QStringLiteral("Silenciar pistas"), [indices, value](Song &s) {
+            bool changed = false;
+            for (int index : indices) {
+                if (index >= 0 && index < static_cast<int>(s.tracks.size())) {
+                    Track &target = s.tracks[static_cast<std::size_t>(index)];
+                    if (target.muted != value) {
+                        target.muted = value;
+                        changed = true;
+                    }
+                }
+            }
+            return changed;
+        });
+    } else if (chosen == solo) {
+        const bool value = !track.solo;
+        m_project.edit(QStringLiteral("Solo de pistas"), [indices, value](Song &s) {
+            bool changed = false;
+            for (int index : indices) {
+                if (index >= 0 && index < static_cast<int>(s.tracks.size())) {
+                    Track &target = s.tracks[static_cast<std::size_t>(index)];
+                    if (target.solo != value) {
+                        target.solo = value;
+                        changed = true;
+                    }
+                }
+            }
+            return changed;
+        });
+    } else if (chosen == remove) {
+        removeTrack();
+    }
 }
 
 void MainWindow::togglePlayback()
@@ -892,49 +1097,96 @@ void MainWindow::addTrack()
         s.tracks.push_back(t);
         return true;
     });
+    m_trackList->clearSelection();
+    m_trackList->setCurrentRow(m_currentTrack, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    updateTrackPanel();
 }
 
 void MainWindow::duplicateTrack()
 {
+    const std::vector<int> indices = selectedTrackIndices();
     const auto &tracks = m_project.song().tracks;
-    if (m_currentTrack < 0 || m_currentTrack >= static_cast<int>(tracks.size()))
+    if (indices.empty())
         return;
-    if (static_cast<int>(tracks.size()) >= kMaxTracks)
+    const int available = kMaxTracks - static_cast<int>(tracks.size());
+    if (available <= 0)
         return;
-    const int src = m_currentTrack;
-    m_currentTrack = static_cast<int>(tracks.size());
-    m_project.edit(QStringLiteral("Duplicar pista"), [src](Song &s) {
-        Track copy = s.tracks[static_cast<std::size_t>(src)];
+
+    std::vector<Track> copies;
+    copies.reserve(static_cast<std::size_t>(std::min(available, static_cast<int>(indices.size()))));
+    for (int index : indices) {
+        if (static_cast<int>(copies.size()) >= available)
+            break;
+        if (index < 0 || index >= static_cast<int>(tracks.size()))
+            continue;
+        Track copy = tracks[static_cast<std::size_t>(index)];
         copy.name += QStringLiteral(" (copia)");
-        copy.color = trackColor(s.tracks.size());
+        copy.color = trackColor(tracks.size() + copies.size());
         copy.muted = false;
         copy.solo = false;
-        s.tracks.push_back(copy);
+        copies.push_back(std::move(copy));
+    }
+    if (copies.empty())
+        return;
+
+    const int firstNewIndex = static_cast<int>(tracks.size());
+    m_currentTrack = firstNewIndex;
+    m_project.edit(QStringLiteral("Duplicar pistas"), [copies](Song &s) {
+        for (const Track &copy : copies)
+            s.tracks.push_back(copy);
         return true;
     });
+
+    m_trackList->clearSelection();
+    for (int i = 0; i < static_cast<int>(copies.size()); ++i) {
+        const int row = firstNewIndex + i;
+        if (row < m_trackList->count())
+            m_trackList->item(row)->setSelected(true);
+    }
+    m_trackList->setCurrentRow(firstNewIndex, QItemSelectionModel::NoUpdate);
+    updateTrackPanel();
 }
 
 void MainWindow::removeTrack()
 {
-    const auto &tracks = m_project.song().tracks;
-    const int index = m_currentTrack;
-    if (index < 0 || index >= static_cast<int>(tracks.size()))
+    std::vector<int> indices = selectedTrackIndices();
+    const int trackCount = static_cast<int>(m_project.song().tracks.size());
+    if (indices.empty())
         return;
-    if (tracks.size() == 1) {
+    if (static_cast<int>(indices.size()) >= trackCount) {
         QMessageBox::information(this, QStringLiteral("Necesitas una pista"),
                                  QStringLiteral("El proyecto debe conservar al menos una pista."));
         return;
     }
-    const Track &t = tracks[static_cast<std::size_t>(index)];
-    const auto answer = QMessageBox::question(
-        this, QStringLiteral("Borrar pista"),
-        QStringLiteral("¿Borrar la pista «%1» con sus %2 notas?").arg(t.name).arg(t.notes.size()));
+
+    QStringList names;
+    int noteCount = 0;
+    for (int index : indices) {
+        const Track &track = m_project.song().tracks[static_cast<std::size_t>(index)];
+        names.append(track.name);
+        noteCount += static_cast<int>(track.notes.size());
+    }
+    QString description;
+    if (indices.size() == 1) {
+        description = QStringLiteral("¿Borrar la pista «%1» con sus %2 notas?")
+                          .arg(names.front()).arg(noteCount);
+    } else {
+        description = QStringLiteral("¿Borrar las %1 pistas seleccionadas y sus %2 notas?\n\n%3")
+                          .arg(indices.size()).arg(noteCount).arg(names.join(QStringLiteral("\n")));
+    }
+    const auto answer = QMessageBox::question(this, QStringLiteral("Borrar pistas"), description);
     if (answer != QMessageBox::Yes)
         return;
 
-    m_currentTrack = std::max(0, index - 1);
-    m_project.edit(QStringLiteral("Borrar pista"), [index](Song &s) {
-        s.tracks.erase(s.tracks.begin() + index);
+    std::sort(indices.begin(), indices.end(), std::greater<int>());
+    const int nextCurrent = std::min(indices.back(), trackCount - static_cast<int>(indices.size()) - 1);
+    m_currentTrack = std::max(0, nextCurrent);
+    m_trackList->clearSelection();
+    m_project.edit(QStringLiteral("Borrar pistas"), [indices](Song &s) {
+        for (int index : indices) {
+            if (index >= 0 && index < static_cast<int>(s.tracks.size()))
+                s.tracks.erase(s.tracks.begin() + index);
+        }
         return true;
     });
 }
@@ -966,16 +1218,22 @@ void MainWindow::chooseInstrument()
     }
     int bank = 0;
     int preset = 0;
-    if (!choosePreset(this, m_audio, m_presets, bank, preset))
+    if (!choosePreset(this, m_audio, m_presets, m_settings, bank, preset))
         return;
-    const int index = m_currentTrack;
-    m_project.edit(QStringLiteral("Cambiar instrumento"), [index, bank, preset](Song &s) {
-        Track &t = s.tracks[static_cast<std::size_t>(index)];
-        if (t.bank == bank && t.preset == preset)
-            return false;
-        t.bank = bank;
-        t.preset = preset;
-        return true;
+    const std::vector<int> indices = selectedTrackIndices();
+    m_project.edit(QStringLiteral("Cambiar instrumento"), [indices, bank, preset](Song &s) {
+        bool changed = false;
+        for (int index : indices) {
+            if (index < 0 || index >= static_cast<int>(s.tracks.size()))
+                continue;
+            Track &t = s.tracks[static_cast<std::size_t>(index)];
+            if (t.bank != bank || t.preset != preset) {
+                t.bank = bank;
+                t.preset = preset;
+                changed = true;
+            }
+        }
+        return changed;
     });
 }
 
@@ -985,15 +1243,22 @@ void MainWindow::randomInstrument()
         chooseInstrument();
         return;
     }
-    const auto &p = m_presets[static_cast<std::size_t>(QRandomGenerator::global()->bounded(static_cast<int>(m_presets.size())))];
-    const int index = m_currentTrack;
-    const int bank = p.bank;
-    const int preset = p.preset;
-    m_project.edit(QStringLiteral("Instrumento aleatorio"), [index, bank, preset](Song &s) {
-        Track &t = s.tracks[static_cast<std::size_t>(index)];
-        t.bank = bank;
-        t.preset = preset;
-        return true;
+    const std::vector<int> indices = selectedTrackIndices();
+    m_project.edit(QStringLiteral("Instrumento aleatorio"), [this, indices](Song &s) {
+        bool changed = false;
+        for (int index : indices) {
+            if (index < 0 || index >= static_cast<int>(s.tracks.size()))
+                continue;
+            const PresetInfo &presetInfo = m_presets[static_cast<std::size_t>(
+                QRandomGenerator::global()->bounded(static_cast<int>(m_presets.size())))];
+            Track &track = s.tracks[static_cast<std::size_t>(index)];
+            if (track.bank != presetInfo.bank || track.preset != presetInfo.preset) {
+                track.bank = presetInfo.bank;
+                track.preset = presetInfo.preset;
+                changed = true;
+            }
+        }
+        return changed;
     });
 }
 
