@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Lynds Corp Music Studio
+GenericName=Estudio de música
+Comment=Crea música con tus SoundFonts SF2
+Exec=lynds-corp-music-studio
+Icon=multimedia-audio-player
+Terminal=false
+Categories=AudioVideo;Audio;Midi;Qt;
+StartupNotify=true
