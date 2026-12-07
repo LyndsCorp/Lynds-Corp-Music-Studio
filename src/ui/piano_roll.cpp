@@ -40,23 +40,74 @@ void PianoRoll::setTrack(int index)
 {
     m_track = index;
     m_selected = -1;
+    m_selectedNotes.clear();
+    m_dragOrigins.clear();
     updateExtent();
+    update();
+    emit selectionChanged();
+}
+
+void PianoRoll::setSelection(std::set<int> indices, int primary)
+{
+    const Track *t = track();
+    if (!t) {
+        indices.clear();
+    } else {
+        for (auto it = indices.begin(); it != indices.end();) {
+            if (*it < 0 || *it >= static_cast<int>(t->notes.size()))
+                it = indices.erase(it);
+            else
+                ++it;
+        }
+    }
+
+    m_selectedNotes = std::move(indices);
+    if (primary >= 0 && m_selectedNotes.count(primary))
+        m_selected = primary;
+    else
+        m_selected = m_selectedNotes.empty() ? -1 : *m_selectedNotes.rbegin();
+
     update();
     emit selectionChanged();
 }
 
 void PianoRoll::setSelectedNote(int index)
 {
-    m_selected = index;
-    update();
-    emit selectionChanged();
+    std::set<int> selection;
+    if (index >= 0)
+        selection.insert(index);
+    setSelection(std::move(selection), index);
+}
+
+void PianoRoll::toggleNoteSelection(int index)
+{
+    if (index < 0)
+        return;
+
+    std::set<int> selection = m_selectedNotes;
+    if (selection.count(index))
+        selection.erase(index);
+    else
+        selection.insert(index);
+    setSelection(std::move(selection), index);
 }
 
 void PianoRoll::refresh()
 {
     const Track *t = track();
-    if (!t || m_selected >= static_cast<int>(t->notes.size()))
+    if (!t) {
+        m_selectedNotes.clear();
         m_selected = -1;
+    } else {
+        for (auto it = m_selectedNotes.begin(); it != m_selectedNotes.end();) {
+            if (*it < 0 || *it >= static_cast<int>(t->notes.size()))
+                it = m_selectedNotes.erase(it);
+            else
+                ++it;
+        }
+        if (!m_selectedNotes.count(m_selected))
+            m_selected = m_selectedNotes.empty() ? -1 : *m_selectedNotes.rbegin();
+    }
     updateExtent();
     update();
     emit selectionChanged();
@@ -150,7 +201,7 @@ void PianoRoll::paintEvent(QPaintEvent *)
         for (int i = 0; i < static_cast<int>(t->notes.size()); ++i) {
             const Note &note = t->notes[static_cast<std::size_t>(i)];
             const QRect r = noteRect(note);
-            const bool selected = i == m_selected;
+            const bool selected = m_selectedNotes.count(i) != 0;
             const QColor fill = note.muted ? QColor("#4b5563") : t->color;
             QColor edge = selected ? QColor("#ffffff") : (note.muted ? QColor("#9ca3af") : fill.darker(130));
             QPen pen(edge, selected ? 2 : 1);
@@ -182,7 +233,7 @@ void PianoRoll::mousePressEvent(QMouseEvent *event)
 
     if (event->button() == Qt::RightButton) {
         const int hit = noteAt(m_pressPos);
-        if (hit >= 0 && hit != m_selected)
+        if (hit >= 0 && !m_selectedNotes.count(hit))
             setSelectedNote(hit);
         return;
     }
@@ -197,27 +248,56 @@ void PianoRoll::mousePressEvent(QMouseEvent *event)
     if (m_pressPos.x() < kKeyWidth || !track())
         return;
 
-    m_changed = false;
-    m_project.beginDrag();
     const int hit = noteAt(m_pressPos);
-    const int ti = m_track;
+    const bool controlHeld = event->modifiers().testFlag(Qt::ControlModifier);
+    if (controlHeld) {
+        if (hit >= 0)
+            toggleNoteSelection(hit);
+        else if (!m_selectedNotes.empty())
+            setSelectedNote(-1);
+        m_drag = Drag::None;
+        return;
+    }
+
     if (hit >= 0) {
-        setSelectedNote(hit);
+        if (!m_selectedNotes.count(hit))
+            setSelectedNote(hit);
+        else if (m_selected != hit) {
+            m_selected = hit;
+            update();
+            emit selectionChanged();
+        }
+
+        m_changed = false;
+        m_project.beginDrag();
+        m_dragOrigins.clear();
+        for (const int index : m_selectedNotes) {
+            if (index >= 0 && index < static_cast<int>(track()->notes.size()))
+                m_dragOrigins.emplace_back(index, track()->notes[static_cast<std::size_t>(index)]);
+        }
         m_origin = track()->notes[static_cast<std::size_t>(hit)];
         m_drag = noteRect(m_origin).right() - 8 <= m_pressPos.x() ? Drag::Resize : Drag::Move;
-    } else {
-        const double start = snapped(beatAt(m_pressPos.x()));
-        const int pitch = pitchAt(m_pressPos.y());
-        const double snap = m_snap;
-        m_project.updateDrag([ti, start, pitch, snap](Song &s) {
-            s.tracks[static_cast<std::size_t>(ti)].notes.push_back(Note{pitch, start, snap, 100, false});
-        });
-        m_selected = static_cast<int>(track()->notes.size()) - 1;
-        m_origin = track()->notes[static_cast<std::size_t>(m_selected)];
-        m_drag = Drag::Create;
-        m_changed = true;
-        emit selectionChanged();
+        update();
+        return;
     }
+
+    setSelectedNote(-1);
+    m_changed = false;
+    m_project.beginDrag();
+    const int ti = m_track;
+    const double start = snapped(beatAt(m_pressPos.x()));
+    const int pitch = pitchAt(m_pressPos.y());
+    const double snap = m_snap;
+    m_project.updateDrag([ti, start, pitch, snap](Song &s) {
+        s.tracks[static_cast<std::size_t>(ti)].notes.push_back(Note{pitch, start, snap, 100, false});
+    });
+    m_selected = static_cast<int>(track()->notes.size()) - 1;
+    m_selectedNotes = {m_selected};
+    m_origin = track()->notes[static_cast<std::size_t>(m_selected)];
+    m_dragOrigins = {{m_selected, m_origin}};
+    m_drag = Drag::Create;
+    m_changed = true;
+    emit selectionChanged();
     update();
 }
 
@@ -228,38 +308,50 @@ void PianoRoll::mouseMoveEvent(QMouseEvent *event)
         emit seekRequested(beatAt(pos.x()));
         return;
     }
-    if (m_drag == Drag::None || !track() || m_selected < 0)
+    if (m_drag == Drag::None || !track() || m_dragOrigins.empty())
         return;
 
     const int ti = m_track;
-    const int si = m_selected;
     const double dx = (pos.x() - m_pressPos.x()) / kBeatWidth;
     const int dy = pos.y() - m_pressPos.y();
-    const Note origin = m_origin;
     const double snap = m_snap;
+    const auto origins = m_dragOrigins;
 
     switch (m_drag) {
     case Drag::Create: {
-        const double length = std::max(snap, snapped(beatAt(pos.x())) - origin.start);
-        m_project.updateDrag([ti, si, length](Song &s) { s.tracks[static_cast<std::size_t>(ti)].notes[static_cast<std::size_t>(si)].length = length; });
-        break;
-    }
-    case Drag::Move: {
-        const double start = std::max(0.0, snapped(origin.start + dx));
-        const int pitch = std::clamp(origin.pitch - static_cast<int>(std::lround(dy / static_cast<double>(kRowHeight))),
-                                     kLowestPitch, kHighestPitch);
-        m_project.updateDrag([ti, si, start, pitch](Song &s) {
-            Note &n = s.tracks[static_cast<std::size_t>(ti)].notes[static_cast<std::size_t>(si)];
-            n.start = start;
-            n.pitch = pitch;
+        if (origins.empty())
+            return;
+        const int si = origins.front().first;
+        const double length = std::max(snap, snapped(beatAt(pos.x())) - origins.front().second.start);
+        m_project.updateDrag([ti, si, length](Song &s) {
+            s.tracks[static_cast<std::size_t>(ti)].notes[static_cast<std::size_t>(si)].length = length;
         });
         break;
     }
-    case Drag::Resize: {
-        const double length = std::max(snap, snapped(origin.length + dx));
-        m_project.updateDrag([ti, si, length](Song &s) { s.tracks[static_cast<std::size_t>(ti)].notes[static_cast<std::size_t>(si)].length = length; });
+    case Drag::Move:
+        m_project.updateDrag([ti, dx, dy, snap, origins](Song &s) {
+            auto &notes = s.tracks[static_cast<std::size_t>(ti)].notes;
+            for (const auto &[index, origin] : origins) {
+                if (index < 0 || index >= static_cast<int>(notes.size()))
+                    continue;
+                Note &n = notes[static_cast<std::size_t>(index)];
+                n.start = std::max(0.0, std::round((origin.start + dx) / snap) * snap);
+                n.pitch = std::clamp(origin.pitch - static_cast<int>(std::lround(dy / static_cast<double>(kRowHeight))),
+                                     kLowestPitch, kHighestPitch);
+            }
+        });
         break;
-    }
+    case Drag::Resize:
+        m_project.updateDrag([ti, dx, snap, origins](Song &s) {
+            auto &notes = s.tracks[static_cast<std::size_t>(ti)].notes;
+            for (const auto &[index, origin] : origins) {
+                if (index < 0 || index >= static_cast<int>(notes.size()))
+                    continue;
+                notes[static_cast<std::size_t>(index)].length =
+                    std::max(snap, std::round((origin.length + dx) / snap) * snap);
+            }
+        });
+        break;
     default:
         return;
     }
@@ -282,6 +374,7 @@ void PianoRoll::mouseReleaseEvent(QMouseEvent *event)
         m_project.cancelDrag();
     m_drag = Drag::None;
     m_changed = false;
+    m_dragOrigins.clear();
     updateExtent();
     update();
     emit selectionChanged();
@@ -332,98 +425,160 @@ void PianoRoll::contextMenuEvent(QContextMenuEvent *event)
     const int hit = noteAt(event->pos());
     if (hit < 0)
         return;
-    setSelectedNote(hit);
-    const bool muted = track()->notes[static_cast<std::size_t>(hit)].muted;
+    if (!m_selectedNotes.count(hit))
+        setSelectedNote(hit);
+    const bool muted = track()->notes[static_cast<std::size_t>(m_selected)].muted;
+    const int count = static_cast<int>(m_selectedNotes.size());
+    const QString suffix = count > 1 ? QStringLiteral(" (%1 notas)").arg(count) : QString();
 
     QMenu menu(this);
-    menu.addAction(muted ? QStringLiteral("Activar nota") : QStringLiteral("Silenciar nota"),
+    menu.addAction((muted ? QStringLiteral("Activar nota") : QStringLiteral("Silenciar nota")) + suffix,
                    [this] { toggleMuteSelectedNote(); });
-    menu.addAction(QStringLiteral("Duplicar nota"), [this] { duplicateSelectedNote(); });
+    menu.addAction((count > 1 ? QStringLiteral("Duplicar notas") : QStringLiteral("Duplicar nota")) + suffix,
+                   [this] { duplicateSelectedNote(); });
     menu.addSeparator();
-    menu.addAction(QStringLiteral("Borrar nota…"), [this] { deleteSelectedNote(); });
+    menu.addAction((count > 1 ? QStringLiteral("Borrar notas…") : QStringLiteral("Borrar nota…")) + suffix,
+                   [this] { deleteSelectedNote(); });
     menu.exec(event->globalPos());
 }
 
 void PianoRoll::deleteSelectedNote()
 {
     const Track *t = track();
-    if (!t || m_selected < 0 || m_selected >= static_cast<int>(t->notes.size()))
+    if (!t || m_selectedNotes.empty())
         return;
-    const Note note = t->notes[static_cast<std::size_t>(m_selected)];
-    const auto answer = QMessageBox::question(
-        this, QStringLiteral("Borrar nota"),
-        QStringLiteral("¿Borrar la nota %1 que empieza en %2 s?")
-            .arg(pitchName(note.pitch)).arg(beatsToSeconds(note.start, m_bpm), 0, 'f', 2));
+
+    const int count = static_cast<int>(m_selectedNotes.size());
+    QString description;
+    if (count == 1) {
+        const Note &note = t->notes[static_cast<std::size_t>(m_selected)];
+        description = QStringLiteral("¿Borrar la nota %1 que empieza en %2 s?")
+                          .arg(pitchName(note.pitch)).arg(beatsToSeconds(note.start, m_bpm), 0, 'f', 2);
+    } else {
+        description = QStringLiteral("¿Borrar las %1 notas seleccionadas?").arg(count);
+    }
+    const auto answer = QMessageBox::question(this, QStringLiteral("Borrar notas"), description);
     if (answer != QMessageBox::Yes)
         return;
 
     const int ti = m_track;
-    const int si = m_selected;
-    m_project.edit(QStringLiteral("Borrar nota"), [ti, si](Song &s) {
+    const std::vector<int> indices(m_selectedNotes.begin(), m_selectedNotes.end());
+    m_selectedNotes.clear();
+    m_selected = -1;
+    m_project.edit(QStringLiteral("Borrar %1 nota(s)").arg(count), [ti, indices](Song &s) {
         auto &notes = s.tracks[static_cast<std::size_t>(ti)].notes;
-        notes.erase(notes.begin() + si);
-        return true;
+        for (auto it = indices.rbegin(); it != indices.rend(); ++it) {
+            if (*it >= 0 && *it < static_cast<int>(notes.size()))
+                notes.erase(notes.begin() + *it);
+        }
+        return !indices.empty();
     });
-    setSelectedNote(-1);
+    update();
+    emit selectionChanged();
 }
 
 void PianoRoll::toggleMuteSelectedNote()
 {
-    if (!track() || m_selected < 0)
+    const Track *t = track();
+    if (!t || m_selected < 0 || m_selectedNotes.empty())
         return;
-    const bool nowMuted = !track()->notes[static_cast<std::size_t>(m_selected)].muted;
+    const bool nowMuted = !t->notes[static_cast<std::size_t>(m_selected)].muted;
     const int ti = m_track;
-    const int si = m_selected;
-    m_project.edit(nowMuted ? QStringLiteral("Silenciar nota") : QStringLiteral("Activar nota"), [ti, si, nowMuted](Song &s) {
-        s.tracks[static_cast<std::size_t>(ti)].notes[static_cast<std::size_t>(si)].muted = nowMuted;
-        return true;
+    const std::vector<int> indices(m_selectedNotes.begin(), m_selectedNotes.end());
+    m_project.edit(nowMuted ? QStringLiteral("Silenciar notas") : QStringLiteral("Activar notas"),
+                   [ti, indices, nowMuted](Song &s) {
+        auto &notes = s.tracks[static_cast<std::size_t>(ti)].notes;
+        bool changed = false;
+        for (const int index : indices) {
+            if (index < 0 || index >= static_cast<int>(notes.size()))
+                continue;
+            Note &note = notes[static_cast<std::size_t>(index)];
+            if (note.muted != nowMuted) {
+                note.muted = nowMuted;
+                changed = true;
+            }
+        }
+        return changed;
     });
 }
 
 void PianoRoll::duplicateSelectedNote()
 {
-    if (!track() || m_selected < 0)
+    const Track *t = track();
+    if (!t || m_selectedNotes.empty())
         return;
+
     const int ti = m_track;
-    const int si = m_selected;
-    m_project.edit(QStringLiteral("Duplicar nota"), [ti, si](Song &s) {
+    const int firstNewIndex = static_cast<int>(t->notes.size());
+    const std::vector<int> indices(m_selectedNotes.begin(), m_selectedNotes.end());
+    m_project.edit(QStringLiteral("Duplicar notas"), [ti, indices](Song &s) {
         auto &notes = s.tracks[static_cast<std::size_t>(ti)].notes;
-        Note copy = notes[static_cast<std::size_t>(si)];
-        copy.start += copy.length;
-        notes.push_back(copy);
-        return true;
+        std::vector<Note> copies;
+        copies.reserve(indices.size());
+        for (const int index : indices) {
+            if (index < 0 || index >= static_cast<int>(notes.size()))
+                continue;
+            Note copy = notes[static_cast<std::size_t>(index)];
+            copy.start += copy.length;
+            copies.push_back(copy);
+        }
+        notes.insert(notes.end(), copies.begin(), copies.end());
+        return !copies.empty();
     });
-    setSelectedNote(static_cast<int>(track()->notes.size()) - 1);
+
+    std::set<int> duplicated;
+    const int duplicatedCount = static_cast<int>(indices.size());
+    for (int i = 0; i < duplicatedCount; ++i)
+        duplicated.insert(firstNewIndex + i);
+    setSelection(std::move(duplicated), firstNewIndex);
 }
 
 void PianoRoll::quantizeSelectedNote()
 {
-    if (!track() || m_selected < 0)
+    if (!track() || m_selectedNotes.empty())
         return;
     const int ti = m_track;
-    const int si = m_selected;
     const double snap = m_snap;
-    m_project.edit(QStringLiteral("Cuantizar nota"), [ti, si, snap](Song &s) {
-        Note &n = s.tracks[static_cast<std::size_t>(ti)].notes[static_cast<std::size_t>(si)];
-        n.start = std::max(0.0, std::round(n.start / snap) * snap);
-        n.length = std::max(snap, std::round(n.length / snap) * snap);
-        return true;
+    const std::vector<int> indices(m_selectedNotes.begin(), m_selectedNotes.end());
+    m_project.edit(QStringLiteral("Cuantizar notas"), [ti, indices, snap](Song &s) {
+        auto &notes = s.tracks[static_cast<std::size_t>(ti)].notes;
+        bool changed = false;
+        for (const int index : indices) {
+            if (index < 0 || index >= static_cast<int>(notes.size()))
+                continue;
+            Note &n = notes[static_cast<std::size_t>(index)];
+            const double start = std::max(0.0, std::round(n.start / snap) * snap);
+            const double length = std::max(snap, std::round(n.length / snap) * snap);
+            if (n.start != start || n.length != length) {
+                n.start = start;
+                n.length = length;
+                changed = true;
+            }
+        }
+        return changed;
     });
 }
 
 void PianoRoll::setSelectedVelocity(int velocity)
 {
-    if (!track() || m_selected < 0)
+    if (!track() || m_selectedNotes.empty())
         return;
     const int v = std::clamp(velocity, 1, 127);
     const int ti = m_track;
-    const int si = m_selected;
-    m_project.edit(QStringLiteral("Cambiar velocidad"), [ti, si, v](Song &s) {
-        Note &n = s.tracks[static_cast<std::size_t>(ti)].notes[static_cast<std::size_t>(si)];
-        if (n.velocity == v)
-            return false;
-        n.velocity = v;
-        return true;
+    const std::vector<int> indices(m_selectedNotes.begin(), m_selectedNotes.end());
+    m_project.edit(QStringLiteral("Cambiar velocidad de notas"), [ti, indices, v](Song &s) {
+        auto &notes = s.tracks[static_cast<std::size_t>(ti)].notes;
+        bool changed = false;
+        for (const int index : indices) {
+            if (index < 0 || index >= static_cast<int>(notes.size()))
+                continue;
+            Note &n = notes[static_cast<std::size_t>(index)];
+            if (n.velocity != v) {
+                n.velocity = v;
+                changed = true;
+            }
+        }
+        return changed;
     });
 }
 
