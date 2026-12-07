@@ -58,7 +58,9 @@ private:
     void openProject();
     bool saveProject(bool saveAs);
     bool confirmDiscard();
-    void exportDialog();
+    void exportAudioDialog();
+    void exportMidiDialog();
+    void exportCsvDialog();
 
     void addTrack();
     void duplicateTrack();

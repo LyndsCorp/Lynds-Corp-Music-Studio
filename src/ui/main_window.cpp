@@ -11,6 +11,7 @@
 #include <QApplication>
 #include <QFont>
 #include <QLineEdit>
+#include <QMenu>
 #include <QScrollArea>
 #include <QCheckBox>
 #include <QCloseEvent>
@@ -177,7 +178,11 @@ void MainWindow::buildUi()
     connect(openBtn, &QPushButton::clicked, this, [this] { openProject(); });
     connect(saveBtn, &QPushButton::clicked, this, [this] { saveProject(false); });
     connect(saveAsBtn, &QPushButton::clicked, this, [this] { saveProject(true); });
-    connect(exportBtn, &QPushButton::clicked, this, [this] { exportDialog(); });
+    auto *exportMenu = new QMenu(exportBtn);
+    exportMenu->addAction(QStringLiteral("Audio…"), this, [this] { exportAudioDialog(); });
+    exportMenu->addAction(QStringLiteral("MIDI…"), this, [this] { exportMidiDialog(); });
+    exportMenu->addAction(QStringLiteral("Lista de notas CSV…"), this, [this] { exportCsvDialog(); });
+    exportBtn->setMenu(exportMenu);
 
     // ---- Transport ----
     auto *transport = new QHBoxLayout;
@@ -435,7 +440,7 @@ void MainWindow::buildUi()
     auto *openSfShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+O")), this);
     connect(openSfShortcut, &QShortcut::activated, this, [this] { chooseSoundFont(); });
     auto *exportShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+E")), this);
-    connect(exportShortcut, &QShortcut::activated, this, [this] { exportDialog(); });
+    connect(exportShortcut, &QShortcut::activated, this, [this] { exportAudioDialog(); });
 }
 
 void MainWindow::restoreLastSession()
@@ -795,58 +800,71 @@ bool MainWindow::saveProject(bool saveAs)
 
 // ---------- Export ----------
 
-void MainWindow::exportDialog()
+void MainWindow::exportAudioDialog()
 {
-    const QStringList filters = {
-        QStringLiteral("WAV PCM 16 bits (*.wav)"),
-        QStringLiteral("WAV PCM 24 bits (*.wav)"),
-        QStringLiteral("WAV Float 32 bits (*.wav)"),
-        QStringLiteral("FLAC sin pérdida (*.flac) · requiere FFmpeg"),
-        QStringLiteral("OGG Vorbis (*.ogg) · requiere FFmpeg"),
-        QStringLiteral("MP3 (*.mp3) · requiere FFmpeg"),
-        QStringLiteral("MIDI estándar (*.mid *.midi)"),
-        QStringLiteral("Lista de notas CSV (*.csv)"),
-    };
-    const QString base = QFileInfo(m_project.filePath().isEmpty() ? QStringLiteral("Mi canción.lcms")
-                                                                   : m_project.filePath()).completeBaseName();
-    QString selected;
-    QString path = QFileDialog::getSaveFileName(this, QStringLiteral("Exportar"), base + QStringLiteral(".wav"),
-                                                filters.join(QStringLiteral(";;")), &selected);
-    if (path.isEmpty())
-        return;
-
-    const int kind = filters.indexOf(selected);
-    const Song &song = m_project.song();
-    QString error;
-    bool ok = false;
-
-    if (kind == 6) {
-        if (!path.endsWith(QStringLiteral(".mid"), Qt::CaseInsensitive) && !path.endsWith(QStringLiteral(".midi"), Qt::CaseInsensitive))
-            path += QStringLiteral(".mid");
-        ok = exportMidi(song, path, error);
-    } else if (kind == 7) {
-        if (!path.endsWith(QStringLiteral(".csv"), Qt::CaseInsensitive))
-            path += QStringLiteral(".csv");
-        ok = exportNotesCsv(song, m_presets, path, error);
-    } else if (!m_audio.hasSoundFont()) {
+    if (!m_audio.hasSoundFont()) {
         QMessageBox::information(this, QStringLiteral("Falta el SoundFont"),
                                  QStringLiteral("Carga un SoundFont para exportar audio. MIDI y CSV no lo necesitan."));
         return;
-    } else if (kind < 3) {
-        if (!path.endsWith(QStringLiteral(".wav"), Qt::CaseInsensitive))
-            path += QStringLiteral(".wav");
-        const WavDepth depth = kind == 0 ? WavDepth::Pcm16 : (kind == 1 ? WavDepth::Pcm24 : WavDepth::Float32);
-        QApplication::setOverrideCursor(Qt::WaitCursor);
-        ok = renderWav(song, song.soundFontPath, path, depth, error);
-        QApplication::restoreOverrideCursor();
-    } else {
-        const QString codec = kind == 3 ? QStringLiteral("flac") : (kind == 4 ? QStringLiteral("ogg") : QStringLiteral("mp3"));
-        QApplication::setOverrideCursor(Qt::WaitCursor);
-        ok = exportCompressed(song, song.soundFontPath, path, codec, error);
-        QApplication::restoreOverrideCursor();
     }
+    const Song &song = m_project.song();
+    ExportOptions opts;
+    const double seconds = beatsToSeconds(songLengthBeats(song), song.bpm);
+    if (!chooseExportOptions(this, opts, seconds))
+        return;
 
+    const QString base = QFileInfo(m_project.filePath().isEmpty() ? QStringLiteral("Mi canción.lcms")
+                                                                   : m_project.filePath()).completeBaseName();
+    const QString suffix = formatSuffix(opts.format);
+    QString path = QFileDialog::getSaveFileName(this, QStringLiteral("Exportar audio"),
+                                                base + QLatin1Char('.') + suffix,
+                                                QStringLiteral("%1 (*.%2)").arg(formatName(opts.format), suffix));
+    if (path.isEmpty())
+        return;
+    if (!path.endsWith(QLatin1Char('.') + suffix, Qt::CaseInsensitive))
+        path += QLatin1Char('.') + suffix;
+
+    QString error;
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    const bool ok = exportAudio(song, song.soundFontPath, path, opts, error);
+    QApplication::restoreOverrideCursor();
     if (!ok) {
+        QMessageBox::critical(this, QStringLiteral("No se pudo exportar"), error);
+        return;
+    }
+    statusBar()->showMessage(QStringLiteral("Exportado: %1").arg(QFileInfo(path).fileName()), 5000);
+}
+
+void MainWindow::exportMidiDialog()
+{
+    const QString base = QFileInfo(m_project.filePath().isEmpty() ? QStringLiteral("Mi canción.lcms")
+                                                                   : m_project.filePath()).completeBaseName();
+    QString path = QFileDialog::getSaveFileName(this, QStringLiteral("Exportar MIDI"), base + QStringLiteral(".mid"),
+                                                QStringLiteral("MIDI estándar (*.mid *.midi)"));
+    if (path.isEmpty())
+        return;
+    if (!path.endsWith(QStringLiteral(".mid"), Qt::CaseInsensitive) && !path.endsWith(QStringLiteral(".midi"), Qt::CaseInsensitive))
+        path += QStringLiteral(".mid");
+    QString error;
+    if (!exportMidi(m_project.song(), path, error)) {
+        QMessageBox::critical(this, QStringLiteral("No se pudo exportar"), error);
+        return;
+    }
+    statusBar()->showMessage(QStringLiteral("Exportado: %1").arg(QFileInfo(path).fileName()), 5000);
+}
+
+void MainWindow::exportCsvDialog()
+{
+    const QString base = QFileInfo(m_project.filePath().isEmpty() ? QStringLiteral("Mi canción.lcms")
+                                                                   : m_project.filePath()).completeBaseName();
+    QString path = QFileDialog::getSaveFileName(this, QStringLiteral("Exportar notas"), base + QStringLiteral(".csv"),
+                                                QStringLiteral("Lista de notas CSV (*.csv)"));
+    if (path.isEmpty())
+        return;
+    if (!path.endsWith(QStringLiteral(".csv"), Qt::CaseInsensitive))
+        path += QStringLiteral(".csv");
+    QString error;
+    if (!exportNotesCsv(m_project.song(), m_presets, path, error)) {
         QMessageBox::critical(this, QStringLiteral("No se pudo exportar"), error);
         return;
     }
