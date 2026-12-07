@@ -2,13 +2,18 @@
 
 #include "audio/audio_engine.h"
 
+#include <algorithm>
+
 #include <QCheckBox>
+#include <QComboBox>
+#include <QDoubleSpinBox>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFormLayout>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QLocale>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QPushButton>
@@ -170,6 +175,109 @@ void editEffects(QWidget *parent, const Effects &initial, const std::function<vo
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
     layout->addWidget(buttons);
     dlg.exec();
+}
+
+bool chooseExportOptions(QWidget *parent, ExportOptions &opts, double songSeconds)
+{
+    QDialog dlg(parent);
+    dlg.setWindowTitle(QStringLiteral("Opciones de exportación de audio"));
+    auto *form = new QFormLayout;
+
+    auto *format = new QComboBox;
+    for (AudioFormat f : {AudioFormat::Wav, AudioFormat::Aiff, AudioFormat::Au, AudioFormat::Flac, AudioFormat::Raw})
+        format->addItem(formatName(f), static_cast<int>(f));
+    format->setCurrentIndex(std::max(0, format->findData(static_cast<int>(opts.format))));
+    form->addRow(QStringLiteral("Formato:"), format);
+
+    auto *depth = new QComboBox;
+    form->addRow(QStringLiteral("Profundidad:"), depth);
+
+    auto *rate = new QComboBox;
+    for (int r : {8000, 16000, 22050, 32000, 44100, 48000})
+        rate->addItem(QStringLiteral("%1 Hz").arg(r), r);
+    rate->setCurrentIndex(std::max(0, rate->findData(opts.sampleRate)));
+    form->addRow(QStringLiteral("Frecuencia:"), rate);
+
+    auto *channels = new QComboBox;
+    channels->addItem(QStringLiteral("Estéreo"), 2);
+    channels->addItem(QStringLiteral("Mono"), 1);
+    channels->setCurrentIndex(opts.channels == 1 ? 1 : 0);
+    form->addRow(QStringLiteral("Canales:"), channels);
+
+    auto *tail = new QDoubleSpinBox;
+    tail->setRange(0.0, 10.0);
+    tail->setSingleStep(0.5);
+    tail->setSuffix(QStringLiteral(" s"));
+    tail->setValue(opts.tailSeconds);
+    form->addRow(QStringLiteral("Cola de reverb:"), tail);
+
+    auto *estimate = new QLabel;
+    estimate->setWordWrap(true);
+    form->addRow(QStringLiteral("Tamaño aproximado:"), estimate);
+
+    auto currentFormat = [format] { return static_cast<AudioFormat>(format->currentData().toInt()); };
+    auto currentDepth = [depth] { return static_cast<SampleDepth>(depth->currentData().toInt()); };
+    auto refillDepths = [&] {
+        const SampleDepth keep = depth->count() ? currentDepth() : opts.depth;
+        depth->blockSignals(true);
+        depth->clear();
+        const AudioFormat f = currentFormat();
+        for (SampleDepth d : {SampleDepth::Pcm16, SampleDepth::Pcm24, SampleDepth::Float32}) {
+            if (!depthSupported(f, d))
+                continue;
+            const QString label = d == SampleDepth::Pcm16 ? QStringLiteral("16 bits")
+                : d == SampleDepth::Pcm24 ? QStringLiteral("24 bits") : QStringLiteral("32 bits (float)");
+            depth->addItem(label, static_cast<int>(d));
+        }
+        const int idx = depth->findData(static_cast<int>(keep));
+        depth->setCurrentIndex(idx >= 0 ? idx : 0);
+        depth->blockSignals(false);
+    };
+    auto updateEstimate = [&] {
+        const double frames = (songSeconds + tail->value()) * rate->currentData().toInt();
+        const int ch = channels->currentData().toInt();
+        const double bytesPerSample = currentDepth() == SampleDepth::Pcm16 ? 2.0
+            : currentDepth() == SampleDepth::Pcm24 ? 3.0 : 4.0;
+        double bytes = frames * ch * bytesPerSample;
+        QString note;
+        if (currentFormat() == AudioFormat::Flac) {
+            bytes *= 0.6;
+            note = QStringLiteral(" (FLAC: estimación, depende del contenido)");
+        }
+        const double mb = bytes / (1024.0 * 1024.0);
+        estimate->setText(QStringLiteral("%1 MB%2").arg(QLocale().toString(mb, 'f', 2)).arg(note));
+    };
+
+    QObject::connect(format, &QComboBox::currentIndexChanged, &dlg, [&] { refillDepths(); updateEstimate(); });
+    QObject::connect(depth, &QComboBox::currentIndexChanged, &dlg, [&] { updateEstimate(); });
+    QObject::connect(rate, &QComboBox::currentIndexChanged, &dlg, [&] { updateEstimate(); });
+    QObject::connect(channels, &QComboBox::currentIndexChanged, &dlg, [&] { updateEstimate(); });
+    QObject::connect(tail, &QDoubleSpinBox::valueChanged, &dlg, [&] { updateEstimate(); });
+
+    // Initial depth list uses the stored option; then fill the estimate.
+    refillDepths();
+    const int wanted = static_cast<int>(opts.depth);
+    if (const int idx = depth->findData(wanted); idx >= 0)
+        depth->setCurrentIndex(idx);
+    updateEstimate();
+
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+
+    auto *layout = new QVBoxLayout(&dlg);
+    layout->addLayout(form);
+    layout->addWidget(buttons);
+
+    if (dlg.exec() != QDialog::Accepted)
+        return false;
+
+    opts.format = currentFormat();
+    opts.depth = currentDepth();
+    opts.sampleRate = rate->currentData().toInt();
+    opts.channels = channels->currentData().toInt();
+    opts.tailSeconds = tail->value();
+    return true;
 }
 
 }  // namespace lcms
