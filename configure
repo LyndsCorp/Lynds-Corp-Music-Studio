@@ -1,2 +1,0 @@
-#!/bin/bash
-cmake -S . -B build       -DCMAKE_BUILD_TYPE=Release       -DCMAKE_PREFIX_PATH="$HOME/Qt6-portable/usr"       -DQt6_DIR="$HOME/Qt6-portable/usr/lib/x86_64-linux-gnu/cmake/Qt6"
