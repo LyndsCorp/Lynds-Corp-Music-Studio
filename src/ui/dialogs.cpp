@@ -1,0 +1,175 @@
+#include "ui/dialogs.h"
+
+#include "audio/audio_engine.h"
+
+#include <QCheckBox>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QFormLayout>
+#include <QFrame>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QPushButton>
+#include <QSlider>
+#include <QVBoxLayout>
+
+namespace lcms {
+
+namespace {
+
+QSlider *addSlider(QFormLayout *form, const QString &label, int lo, int hi, int value)
+{
+    auto *slider = new QSlider(Qt::Horizontal);
+    slider->setRange(lo, hi);
+    slider->setValue(value);
+    auto *number = new QLabel(QString::number(value));
+    number->setMinimumWidth(36);
+    auto *row = new QHBoxLayout;
+    row->addWidget(slider, 1);
+    row->addWidget(number);
+    form->addRow(label, row);
+    QObject::connect(slider, &QSlider::valueChanged, number, [number](int v) { number->setText(QString::number(v)); });
+    return slider;
+}
+
+}  // namespace
+
+bool choosePreset(QWidget *parent, AudioEngine &audio, const std::vector<PresetInfo> &presets,
+                  int &bank, int &preset)
+{
+    QDialog dlg(parent);
+    dlg.setWindowTitle(QStringLiteral("Explorador de instrumentos"));
+    dlg.resize(760, 620);
+    auto *layout = new QVBoxLayout(&dlg);
+
+    auto *search = new QLineEdit;
+    search->setPlaceholderText(QStringLiteral("Buscar por nombre, banco o programa…"));
+    layout->addWidget(search);
+
+    auto *list = new QListWidget;
+    layout->addWidget(list, 1);
+
+    auto *selectedLabel = new QLabel(QStringLiteral("Selecciona un instrumento para escucharlo."));
+    selectedLabel->setObjectName(QStringLiteral("sectionTitle"));
+    layout->addWidget(selectedLabel);
+
+    auto *keys = new QHBoxLayout;
+    const int pitches[] = {60, 62, 64, 65, 67, 69, 71, 72};
+    const char *names[] = {"Do", "Re", "Mi", "Fa", "Sol", "La", "Si", "Do+"};
+    for (int i = 0; i < 8; ++i) {
+        auto *key = new QPushButton(QString::fromUtf8(names[i]));
+        key->setMinimumHeight(52);
+        keys->addWidget(key);
+        const int pitch = pitches[i];
+        QObject::connect(key, &QPushButton::pressed, &dlg, [&audio, pitch] { audio.noteOn(kPreviewChannel, pitch, 100); });
+        QObject::connect(key, &QPushButton::released, &dlg, [&audio, pitch] { audio.noteOff(kPreviewChannel, pitch); });
+    }
+    layout->addLayout(keys);
+
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    layout->addWidget(buttons);
+
+    auto refill = [&] {
+        list->clear();
+        const QString needle = search->text().trimmed().toCaseFolded();
+        for (std::size_t i = 0; i < presets.size(); ++i) {
+            const PresetInfo &p = presets[i];
+            const QString label = QStringLiteral("%1   ·   Banco %2   ·   Programa %3").arg(p.name).arg(p.bank).arg(p.preset);
+            if (!needle.isEmpty() && !label.toCaseFolded().contains(needle))
+                continue;
+            auto *item = new QListWidgetItem(label, list);
+            item->setData(Qt::UserRole, static_cast<int>(i));
+        }
+        if (list->count() > 0)
+            list->setCurrentRow(0);
+    };
+
+    QObject::connect(search, &QLineEdit::textChanged, &dlg, [&](const QString &) { refill(); });
+    QObject::connect(list, &QListWidget::currentRowChanged, &dlg, [&](int row) {
+        if (row < 0 || !list->currentItem())
+            return;
+        const auto index = static_cast<std::size_t>(list->currentItem()->data(Qt::UserRole).toInt());
+        const PresetInfo &p = presets[index];
+        selectedLabel->setText(QStringLiteral("%1 · Banco %2 · Programa %3").arg(p.name).arg(p.bank).arg(p.preset));
+        audio.selectProgram(kPreviewChannel, p.bank, p.preset);
+        audio.allSoundsOff(kPreviewChannel);
+    });
+    QObject::connect(list, &QListWidget::itemDoubleClicked, &dlg, [&dlg] { dlg.accept(); });
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+
+    refill();
+    const bool accepted = dlg.exec() == QDialog::Accepted;
+    audio.allSoundsOff(kPreviewChannel);
+    if (!accepted || !list->currentItem())
+        return false;
+    const auto index = static_cast<std::size_t>(list->currentItem()->data(Qt::UserRole).toInt());
+    bank = presets[index].bank;
+    preset = presets[index].preset;
+    return true;
+}
+
+void editEffects(QWidget *parent, const Effects &initial, const std::function<void(const Effects &)> &onChange)
+{
+    QDialog dlg(parent);
+    dlg.setWindowTitle(QStringLiteral("Efectos globales"));
+    dlg.setMinimumWidth(520);
+    auto *layout = new QVBoxLayout(&dlg);
+    Effects fx = initial;
+
+    auto *reverbBox = new QFrame;
+    reverbBox->setObjectName(QStringLiteral("panel"));
+    auto *reverbLayout = new QVBoxLayout(reverbBox);
+    auto *reverbOn = new QCheckBox(QStringLiteral("Reverb"));
+    reverbOn->setChecked(fx.reverbEnabled);
+    reverbLayout->addWidget(reverbOn);
+    auto *reverbForm = new QFormLayout;
+    reverbLayout->addLayout(reverbForm);
+    auto *room = addSlider(reverbForm, QStringLiteral("Tamaño de sala"), 0, 100, static_cast<int>(fx.reverbRoom * 100));
+    auto *damp = addSlider(reverbForm, QStringLiteral("Absorción"), 0, 100, static_cast<int>(fx.reverbDamping * 100));
+    auto *width = addSlider(reverbForm, QStringLiteral("Anchura estéreo"), 0, 100, static_cast<int>(fx.reverbWidth));
+    auto *rlevel = addSlider(reverbForm, QStringLiteral("Cantidad"), 0, 100, static_cast<int>(fx.reverbLevel * 100));
+    layout->addWidget(reverbBox);
+
+    auto *chorusBox = new QFrame;
+    chorusBox->setObjectName(QStringLiteral("panel"));
+    auto *chorusLayout = new QVBoxLayout(chorusBox);
+    auto *chorusOn = new QCheckBox(QStringLiteral("Chorus"));
+    chorusOn->setChecked(fx.chorusEnabled);
+    chorusLayout->addWidget(chorusOn);
+    auto *chorusForm = new QFormLayout;
+    chorusLayout->addLayout(chorusForm);
+    auto *voices = addSlider(chorusForm, QStringLiteral("Voces"), 0, 8, fx.chorusVoices);
+    auto *clevel = addSlider(chorusForm, QStringLiteral("Cantidad"), 0, 100, static_cast<int>(fx.chorusLevel * 100));
+    auto *speed = addSlider(chorusForm, QStringLiteral("Velocidad"), 10, 500, static_cast<int>(fx.chorusSpeed * 100));
+    auto *depth = addSlider(chorusForm, QStringLiteral("Profundidad"), 0, 210, static_cast<int>(fx.chorusDepth * 10));
+    layout->addWidget(chorusBox);
+
+    auto apply = [&] {
+        fx.reverbEnabled = reverbOn->isChecked();
+        fx.reverbRoom = room->value() / 100.0;
+        fx.reverbDamping = damp->value() / 100.0;
+        fx.reverbWidth = width->value();
+        fx.reverbLevel = rlevel->value() / 100.0;
+        fx.chorusEnabled = chorusOn->isChecked();
+        fx.chorusVoices = voices->value();
+        fx.chorusLevel = clevel->value() / 100.0;
+        fx.chorusSpeed = speed->value() / 100.0;
+        fx.chorusDepth = depth->value() / 10.0;
+        onChange(fx);
+    };
+    QObject::connect(reverbOn, &QCheckBox::toggled, &dlg, [apply](bool) { apply(); });
+    QObject::connect(chorusOn, &QCheckBox::toggled, &dlg, [apply](bool) { apply(); });
+    for (QSlider *s : {room, damp, width, rlevel, voices, clevel, speed, depth})
+        QObject::connect(s, &QSlider::valueChanged, &dlg, [apply](int) { apply(); });
+
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    layout->addWidget(buttons);
+    dlg.exec();
+}
+
+}  // namespace lcms

@@ -1,0 +1,72 @@
+#pragma once
+
+#include "model/project.h"
+
+#include <QPoint>
+#include <QRect>
+#include <QWidget>
+
+#include <algorithm>
+
+namespace lcms {
+
+// Note editor. The top band is the time ruler: click or drag to move the playhead,
+// double-click to play from that point.
+class PianoRoll : public QWidget {
+    Q_OBJECT
+public:
+    explicit PianoRoll(Project &project, QWidget *parent = nullptr);
+
+    void setTrack(int index);
+    int trackIndex() const { return m_track; }
+    int selectedNote() const { return m_selected; }
+    void setSelectedNote(int index);
+    void setSnap(double beats) { m_snap = std::max(0.0625, beats); update(); }
+    void setPlayhead(double beat) { m_playhead = beat; update(); }
+    void setBpm(double bpm) { m_bpm = bpm; update(); }
+    void refresh();
+
+    void deleteSelectedNote();        // asks for confirmation
+    void toggleMuteSelectedNote();
+    void duplicateSelectedNote();
+    void quantizeSelectedNote();
+    void setSelectedVelocity(int velocity);
+
+signals:
+    void seekRequested(double beat);
+    void playFromRequested(double beat);
+    void selectionChanged();
+
+protected:
+    void paintEvent(QPaintEvent *) override;
+    void mousePressEvent(QMouseEvent *event) override;
+    void mouseMoveEvent(QMouseEvent *event) override;
+    void mouseReleaseEvent(QMouseEvent *event) override;
+    void mouseDoubleClickEvent(QMouseEvent *event) override;
+    void keyPressEvent(QKeyEvent *event) override;
+    void contextMenuEvent(QContextMenuEvent *event) override;
+
+private:
+    enum class Drag { None, Create, Move, Resize, Scrub };
+
+    const Track *track() const;
+    int noteAt(const QPoint &point) const;
+    QRect noteRect(const Note &note) const;
+    double beatAt(int x) const;
+    double snapped(double beat) const;
+    int pitchAt(int y) const;
+    void updateExtent();
+
+    Project &m_project;
+    int m_track = 0;
+    int m_selected = -1;
+    double m_snap = 0.25;
+    double m_playhead = 0.0;
+    double m_bpm = 110.0;
+    Drag m_drag = Drag::None;
+    QPoint m_pressPos;
+    Note m_origin;
+    bool m_changed = false;
+};
+
+}  // namespace lcms
