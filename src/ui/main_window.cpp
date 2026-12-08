@@ -5,6 +5,7 @@
 #include "ui/dialogs.h"
 #include "ui/mixer_view.h"
 #include "ui/piano_roll.h"
+#include "ui/settings_utils.h"
 #include "ui/theme.h"
 
 #include <QAction>
@@ -86,6 +87,8 @@ MainWindow::MainWindow()
     QDir().mkpath(QDir::homePath() + QStringLiteral("/.config"));
     m_settings.setFallbacksEnabled(false);
     m_settings.beginGroup(QStringLiteral("Lynds Corp Music Studio"));
+    // Migrate old percent-encoded section headers to LyndsCorp's literal-space format.
+    syncLyndsSettings(m_settings);
 
     setWindowTitle(QStringLiteral("Lynds Corp Music Studio"));
     resize(1450, 920);
@@ -125,7 +128,7 @@ void MainWindow::closeEvent(QCloseEvent *event)
     }
     m_transport.stop();
     m_settings.setValue(QStringLiteral("windowGeometry"), saveGeometry());
-    m_settings.sync();
+    syncLyndsSettings(m_settings);
     QMainWindow::closeEvent(event);
 }
 
@@ -198,7 +201,7 @@ void MainWindow::buildUi()
         if (m_roll)
             m_roll->setLightMode(light);
         m_settings.setValue(QStringLiteral("lightTheme"), light);
-        m_settings.sync();
+        syncLyndsSettings(m_settings);
     });
     root->addLayout(header);
 
@@ -906,6 +909,7 @@ void MainWindow::chooseSoundFont()
         return true;
     });
     m_settings.setValue(QStringLiteral("lastSoundFontPath"), canonical);
+    syncLyndsSettings(m_settings);
     statusBar()->showMessage(QStringLiteral("SoundFont cargado: %1 · %2 instrumentos")
                                  .arg(QFileInfo(path).fileName()).arg(m_presets.size()), 4000);
 }
@@ -966,6 +970,7 @@ bool MainWindow::openProjectFile(const QString &path)
     m_currentTrack = 0;
     m_project.replace(song, QFileInfo(path).absoluteFilePath());
     m_settings.setValue(QStringLiteral("lastProjectPath"), path);
+    syncLyndsSettings(m_settings);
     statusBar()->showMessage(QStringLiteral("Proyecto abierto: %1").arg(QFileInfo(path).fileName()), 4000);
     return true;
 }
@@ -1002,6 +1007,7 @@ bool MainWindow::saveProject(bool saveAs)
     m_project.markSaved();
     m_settings.setValue(QStringLiteral("lastProjectPath"), path);
     m_settings.setValue(QStringLiteral("lastSoundFontPath"), m_project.song().soundFontPath);
+    syncLyndsSettings(m_settings);
     statusBar()->showMessage(QStringLiteral("Guardado: %1").arg(QFileInfo(path).fileName()), 3000);
     return true;
 }

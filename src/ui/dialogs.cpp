@@ -1,6 +1,7 @@
 #include "ui/dialogs.h"
 
 #include "audio/audio_engine.h"
+#include "ui/settings_utils.h"
 
 #include <algorithm>
 
@@ -181,7 +182,7 @@ bool choosePreset(QWidget *parent, AudioEngine &audio, const std::vector<PresetI
         else
             favoriteIds.append(id);
         settings.setValue(QStringLiteral("favoriteInstruments"), favoriteIds);
-        settings.sync();
+        syncLyndsSettings(settings);
         refill();
     });
 
@@ -210,7 +211,7 @@ bool choosePreset(QWidget *parent, AudioEngine &audio, const std::vector<PresetI
         else
             tagMap.insert(id, tags);
         settings.setValue(QStringLiteral("instrumentTags"), QVariant::fromValue(tagMap));
-        settings.sync();
+        syncLyndsSettings(settings);
         refill();
     });
 
