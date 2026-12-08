@@ -2,3 +2,5 @@ COMPILER="ninja"
 
 BUILD_DIR=".build"
 BUILD_DIR_SAN=".build-san"
+
+OUTPUT_FILE="lynds-corp-music-studio"

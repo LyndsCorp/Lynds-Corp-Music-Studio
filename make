@@ -51,8 +51,11 @@ if [ "$1" = "help" ]; then
     echo "  ${0} help       → Mostrar esta ayuda"
     echo
     echo -e "${NJ}Variables opcionales en .cenv:${NC}"
-    echo "  BUILD_DIR       → Directorio de build normal    (defecto: .build)"
+    echo "  BUILD_DIR       → Directorio de build normal    (defecto: build)"
     echo "  BUILD_DIR_SAN   → Directorio de build sanitizer (defecto: \${BUILD_DIR}-san)"
+    echo "  OUTPUT_FILENAME → Nombre del ejecutable de salida (requerido en modo g++/clang++)"
+    echo "  CXXFLAGS        → Flags extra de compilación (opcional)"
+    echo "  LDFLAGS         → Flags extra de enlazado      (opcional)"
     exit 0
 fi
 
@@ -108,6 +111,9 @@ elif [ "$CPU_CORES" -le 0 ]; then
     CPU_CORES=1
 fi
 
+# Nunca permitir 0 (p.ej. 1 core / 2 = 0)
+[ "$CPU_CORES" -lt 1 ] && CPU_CORES=1
+
 echo -e "${LC}[Lynds Corp]${NC} Usando ${NJ}$CPU_CORES${NC} procesadores."
 
 # ============================
@@ -115,7 +121,7 @@ echo -e "${LC}[Lynds Corp]${NC} Usando ${NJ}$CPU_CORES${NC} procesadores."
 # ============================
 if [ -z "$COMPILER" ]; then
     echo -e "${ERR}[ERROR]${NC} La variable COMPILER no está definida en .cenv."
-    echo -e "${LC}[Lynds Corp]${NC} Define la variable COMPILER con estos posibles valores: 'g++', 'clang++', 'ninja' o 'cmake'."
+    echo -e "${LC}[Lynds Corp]${NC} Define la variable COMPILER con estos posibles valores: 'g++', 'clang++', 'ninja' o 'make'."
     exit 1
 fi
 
@@ -127,14 +133,6 @@ echo -e "${LC}[Lynds Corp]${NC} Compilador seleccionado: ${NJ}$COMPILER${NC}"
 SAN_FLAGS=""
 if [ "$SANITIZE_MODE" = true ]; then
     SAN_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g"
-fi
-
-# ============================
-#  Verificar herramientas base
-# ============================
-if ! command -v cmake >/dev/null 2>&1; then
-    echo -e "${ERR}[ERROR]${NC} cmake no está instalado."
-    exit 1
 fi
 
 # ============================
@@ -151,26 +149,6 @@ mkdir -p "$ACTIVE_BUILD_DIR"
 cd "$ACTIVE_BUILD_DIR"
 
 # ============================
-#  Helper: localizar herramientas de Qt6
-# ============================
-find_qt_tool() {
-    local tool="$1" dir
-    command -v "${tool}6"     >/dev/null 2>&1 && { command -v "${tool}6";     return 0; }
-    command -v "${tool}-qt6"  >/dev/null 2>&1 && { command -v "${tool}-qt6";  return 0; }
-    if command -v qtpaths6 >/dev/null 2>&1; then
-        dir=$(qtpaths6 --query QT_HOST_LIBEXECS 2>/dev/null || true)
-        [ -n "$dir" ] && [ -x "$dir/$tool" ] && { echo "$dir/$tool"; return 0; }
-    fi
-    dir=$(pkg-config --variable=libexecdir Qt6Core 2>/dev/null || true)
-    [ -n "$dir" ] && [ -x "$dir/$tool" ] && { echo "$dir/$tool"; return 0; }
-    command -v "$tool" >/dev/null 2>&1 && { command -v "$tool"; return 0; }
-    for dir in /usr/lib/qt6/libexec /usr/lib/qt6/bin /usr/libexec; do
-        [ -x "$dir/$tool" ] && { echo "$dir/$tool"; return 0; }
-    done
-    return 1
-}
-
-# ============================
 #  Lógica según COMPILER
 # ============================
 case "$COMPILER" in
@@ -178,6 +156,10 @@ case "$COMPILER" in
     ninja)
         if ! command -v ninja >/dev/null 2>&1; then
             echo -e "${ERR}[ERROR]${NC} ninja no está instalado."
+            exit 1
+        fi
+        if ! command -v cmake >/dev/null 2>&1; then
+            echo -e "${ERR}[ERROR]${NC} cmake no está instalado."
             exit 1
         fi
 
@@ -199,6 +181,15 @@ case "$COMPILER" in
         ;;
 
     make)
+        if ! command -v make >/dev/null 2>&1; then
+            echo -e "${ERR}[ERROR]${NC} make no está instalado."
+            exit 1
+        fi
+        if ! command -v cmake >/dev/null 2>&1; then
+            echo -e "${ERR}[ERROR]${NC} cmake no está instalado."
+            exit 1
+        fi
+
         CMAKE_ARGS=()
         if [ -n "$SAN_FLAGS" ]; then
             CMAKE_ARGS+=(-DCMAKE_CXX_FLAGS="$SAN_FLAGS")
@@ -216,95 +207,60 @@ case "$COMPILER" in
         ;;
 
     g++* | clang++*)
-        REALCOMP=$(echo "$COMPILER" | awk '{print $1}')
-        OPTFLAGS=$(echo "$COMPILER" | grep -oE '\-O[0-3]' || true)
+        # ---- Parsing en bash puro ----
+        REALCOMP="${COMPILER%% *}"
+        OPTFLAGS=""
+        if [[ "$COMPILER" =~ -O[0-3] ]]; then
+            OPTFLAGS="${BASH_REMATCH[0]}"
+        fi
 
         if ! command -v "$REALCOMP" >/dev/null 2>&1; then
             echo -e "${ERR}[ERROR]${NC} El compilador '$REALCOMP' no está en PATH."
             exit 1
         fi
 
-        if ! command -v pkg-config >/dev/null 2>&1; then
-            echo -e "${ERR}[ERROR]${NC} pkg-config no está instalado."
+        if [ -z "$OUTPUT_FILENAME" ]; then
+            echo -e "${ERR}[ERROR]${NC} La variable OUTPUT_FILENAME no está definida en .cenv."
+            echo -e "${LC}[Lynds Corp]${NC} Define OUTPUT_FILENAME con el nombre del ejecutable de salida."
             exit 1
         fi
 
-        MOC_BIN=$(find_qt_tool moc) || { echo -e "${ERR}[ERROR]${NC} moc de Qt6 no encontrado (¿qt6-base-dev-tools?)."; exit 1; }
-        RCC_BIN=$(find_qt_tool rcc) || true
-        UIC_BIN=$(find_qt_tool uic) || true
-
-        echo -e "${LC}[Lynds Corp]${NC} moc: ${NJ}$MOC_BIN${NC}"
-        [ -n "$RCC_BIN" ] && echo -e "${LC}[Lynds Corp]${NC} rcc: ${NJ}$RCC_BIN${NC}"
-        [ -n "$UIC_BIN" ] && echo -e "${LC}[Lynds Corp]${NC} uic: ${NJ}$UIC_BIN${NC}"
-        echo -e "${LC}[Lynds Corp]${NC} Flags de optimización: ${OPTFLAGS}"
-        echo -e "${LC}[Lynds Corp]${NC} Flags de sanitizers: ${SAN_FLAGS}"
-
-        read -r -a QT_CFLAGS <<< "$(pkg-config --cflags Qt6Widgets Qt6Gui Qt6Core Qt6Multimedia)"
-        read -r -a QT_LIBS   <<< "$(pkg-config --libs   Qt6Widgets Qt6Gui Qt6Core Qt6Multimedia)"
-        read -r -a FS_CFLAGS <<< "$(pkg-config --cflags fluidsynth)"
-        read -r -a FS_LIBS   <<< "$(pkg-config --libs   fluidsynth)"
-
+        # ---- Verificar src/ ----
         SRC_DIR="$PROJECT_DIR/src"
-        GENERATED_CPP=()
-
-        # ---- uic ----
-        if [ -n "$UIC_BIN" ]; then
-            while IFS= read -r -d '' ui; do
-                base=$(basename "${ui%.ui}")
-                "$UIC_BIN" "$ui" -o "ui_${base}.h"
-                echo -e "${LC}[Lynds Corp]${NC} uic: $(basename "$ui") → ui_${base}.h"
-            done < <(find "$SRC_DIR" -name '*.ui' -print0 2>/dev/null)
+        if [ ! -d "$SRC_DIR" ]; then
+            echo -e "${ERR}[ERROR]${NC} No existe el directorio '$SRC_DIR'."
+            exit 1
         fi
 
-        # ---- rcc ----
-        if [ -n "$RCC_BIN" ]; then
-            while IFS= read -r -d '' qrc; do
-                base=$(basename "${qrc%.qrc}")
-                "$RCC_BIN" "$qrc" -o "qrc_${base}.cpp"
-                GENERATED_CPP+=("qrc_${base}.cpp")
-                echo -e "${LC}[Lynds Corp]${NC} rcc: $(basename "$qrc") → qrc_${base}.cpp"
-            done < <(find "$SRC_DIR" -name '*.qrc' -print0 2>/dev/null)
-        fi
+        echo -e "${LC}[Lynds Corp]${NC} Salida: ${NJ}$OUTPUT_FILENAME${NC}"
+        echo -e "${LC}[Lynds Corp]${NC} Flags de optimización: ${OPTFLAGS:-<ninguno>}"
+        echo -e "${LC}[Lynds Corp]${NC} Flags de sanitizers: ${SAN_FLAGS:-<ninguno>}"
+        [ -n "$CXXFLAGS" ] && echo -e "${LC}[Lynds Corp]${NC} CXXFLAGS: ${NJ}$CXXFLAGS${NC}"
+        [ -n "$LDFLAGS"  ] && echo -e "${LC}[Lynds Corp]${NC} LDFLAGS:  ${NJ}$LDFLAGS${NC}"
 
-        # ---- moc ----
-        MOC_EXTRA=(-I"$SRC_DIR" -I.)
-        for f in "${QT_CFLAGS[@]}"; do
-            case "$f" in
-                -D*|-I*) MOC_EXTRA+=("$f") ;;
-            esac
-        done
-
-        while IFS= read -r -d '' hdr; do
-            if grep -qE 'Q_OBJECT|Q_GADGET' "$hdr"; then
-                rel="${hdr#"$SRC_DIR"/}"
-                rel="${rel%.*}"
-                rel="${rel//\//_}"
-                out="moc_${rel}.cpp"
-                "$MOC_BIN" "${MOC_EXTRA[@]}" "$hdr" -o "$out"
-                GENERATED_CPP+=("$out")
-                echo -e "${LC}[Lynds Corp]${NC} moc: $(basename "$hdr") → $out"
-            fi
-        done < <(find "$SRC_DIR" \( -name '*.h' -o -name '*.hpp' \) -print0)
-
-        # ---- Compilar ----
-        echo -e "${LC}[Lynds Corp]${NC} Compilando con $CPU_CORES procesadores..."
-
+        # ---- Recoger fuentes ----
         OBJ_FILES=()
         ALL_CPP=()
         while IFS= read -r -d '' f; do ALL_CPP+=("$f"); done < <(find "$SRC_DIR" -name '*.cpp' -print0)
-        for g in "${GENERATED_CPP[@]}"; do ALL_CPP+=("./$g"); done
+
+        if [ "${#ALL_CPP[@]}" -eq 0 ]; then
+            echo -e "${ERR}[ERROR]${NC} No se encontraron archivos .cpp en '$SRC_DIR'."
+            exit 1
+        fi
+
+        # ---- Compilar ----
+        echo -e "${LC}[Lynds Corp]${NC} Compilando ${NJ}${#ALL_CPP[@]}${NC} fuentes con ${NJ}$CPU_CORES${NC} procesadores..."
 
         FAILED=0
         for f in "${ALL_CPP[@]}"; do
-            rel="${f#./}"
-            rel="${rel#"$SRC_DIR"/}"
+            rel="${f#"$SRC_DIR"/}"
             rel="${rel//\//_}"
             obj="${rel%.cpp}.o"
             OBJ_FILES+=("$obj")
 
+            # shellcheck disable=SC2086
             "$REALCOMP" -std=c++17 -Wall -Wextra -Wpedantic -Wshadow -fPIE \
-                -I"$SRC_DIR" -I. "${QT_CFLAGS[@]}" "${FS_CFLAGS[@]}" \
-                $OPTFLAGS $SAN_FLAGS -c "$f" -o "$obj" &
+                -I"$SRC_DIR" $CXXFLAGS $OPTFLAGS $SAN_FLAGS -c "$f" -o "$obj" &
 
             while [ "$(jobs -rp | wc -l)" -ge "$CPU_CORES" ]; do
                 if ! wait -n; then FAILED=1; break; fi
@@ -319,9 +275,10 @@ case "$COMPILER" in
         fi
 
         # ---- Enlazar ----
-        echo -e "${LC}[Lynds Corp]${NC} Enlazando..."
-        "$REALCOMP" "${OBJ_FILES[@]}" -o "$PROJECT_DIR/lynds-corp-music-studio" \
-            "${QT_LIBS[@]}" "${FS_LIBS[@]}" $SAN_FLAGS
+        echo -e "${LC}[Lynds Corp]${NC} Enlazando → ${NJ}$OUTPUT_FILENAME${NC}..."
+        # shellcheck disable=SC2086
+        "$REALCOMP" "${OBJ_FILES[@]}" -o "$PROJECT_DIR/$OUTPUT_FILENAME" \
+            $LDFLAGS $SAN_FLAGS
         ;;
 
     *)
