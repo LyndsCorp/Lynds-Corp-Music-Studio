@@ -1,7 +1,11 @@
 /build/
+/build-san/
+/.build/
+/.build-san/
 CMakeFiles/
 CMakeCache.txt
 cmake_install.cmake
 Makefile
 *.user
 *.wav
+/lynds-corp-music-studio
