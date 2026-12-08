@@ -50,7 +50,7 @@ if [ "$1" = "help" ]; then
     echo "  ${0} sanitize   → Compilar con sanitizers (ASan + UBSan)"
     echo "  ${0} help       → Mostrar esta ayuda"
     echo
-    echo -e "${NJ}Variables opcionales en .cenv:${NC}"
+    echo -e "${NJ}Variables opcionales en .lmake:${NC}"
     echo "  BUILD_DIR       → Directorio de build normal    (defecto: build)"
     echo "  BUILD_DIR_SAN   → Directorio de build sanitizer (defecto: \${BUILD_DIR}-san)"
     echo "  OUTPUT_FILENAME → Nombre del ejecutable de salida (requerido en modo g++/clang++)"
@@ -60,14 +60,14 @@ if [ "$1" = "help" ]; then
 fi
 
 # ============================
-#  Cargar .cenv
+#  Cargar .lmake
 # ============================
 CENV_LOADED=false
-if [ -f .cenv ]; then
-    echo -e "${LC}[Lynds Corp]${NC} Cargando variables desde .cenv..."
+if [ -f .lmake ]; then
+    echo -e "${LC}[Lynds Corp]${NC} Cargando variables desde .lmake..."
     set -a
     # shellcheck disable=SC1091
-    . ./.cenv
+    . ./.lmake
     set +a
     CENV_LOADED=true
 fi
@@ -91,10 +91,10 @@ if [ "$1" = "sanitize" ]; then
 fi
 
 # ============================
-#  Requerir .cenv para build
+#  Requerir .lmake para build
 # ============================
 if [ "$CENV_LOADED" != true ]; then
-    echo -e "${ERR}[ERROR]${NC} No existe .cenv en el directorio actual."
+    echo -e "${ERR}[ERROR]${NC} No existe .lmake en el directorio actual."
     exit 1
 fi
 
@@ -120,7 +120,7 @@ echo -e "${LC}[Lynds Corp]${NC} Usando ${NJ}$CPU_CORES${NC} procesadores."
 #  Verificar variable COMPILER
 # ============================
 if [ -z "$COMPILER" ]; then
-    echo -e "${ERR}[ERROR]${NC} La variable COMPILER no está definida en .cenv."
+    echo -e "${ERR}[ERROR]${NC} La variable COMPILER no está definida en .lmake."
     echo -e "${LC}[Lynds Corp]${NC} Define la variable COMPILER con estos posibles valores: 'g++', 'clang++', 'ninja' o 'make'."
     exit 1
 fi
@@ -220,7 +220,7 @@ case "$COMPILER" in
         fi
 
         if [ -z "$OUTPUT_FILENAME" ]; then
-            echo -e "${ERR}[ERROR]${NC} La variable OUTPUT_FILENAME no está definida en .cenv."
+            echo -e "${ERR}[ERROR]${NC} La variable OUTPUT_FILENAME no está definida en .lmake."
             echo -e "${LC}[Lynds Corp]${NC} Define OUTPUT_FILENAME con el nombre del ejecutable de salida."
             exit 1
         fi
