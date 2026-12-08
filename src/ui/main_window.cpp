@@ -106,6 +106,7 @@ MainWindow::MainWindow()
     m_lightMode->setChecked(lightTheme);
     m_lightMode->blockSignals(false);
     setStyleSheet(studioStyleSheet(lightTheme));
+    m_roll->setLightMode(lightTheme);
 
     restoreLastSession();
     refreshAll();
@@ -194,6 +195,8 @@ void MainWindow::buildUi()
     header->addWidget(m_lightMode);
     connect(m_lightMode, &QCheckBox::toggled, this, [this](bool light) {
         setStyleSheet(studioStyleSheet(light));
+        if (m_roll)
+            m_roll->setLightMode(light);
         m_settings.setValue(QStringLiteral("lightTheme"), light);
         m_settings.sync();
     });

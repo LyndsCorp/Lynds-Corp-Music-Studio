@@ -25,6 +25,7 @@ public:
     int selectedNote() const { return m_selected; }
     const std::set<int> &selectedNotes() const { return m_selectedNotes; }
     void setSelectedNote(int index);
+    void setLightMode(bool light) { m_lightMode = light; update(); }
     void setSnap(double beats) { m_snap = std::max(0.0625, beats); update(); }
     void setPlayhead(double beat) { m_playhead = beat; update(); }
     void setBpm(double bpm) { m_bpm = bpm; update(); }
@@ -52,6 +53,7 @@ protected:
     void mouseDoubleClickEvent(QMouseEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
     void contextMenuEvent(QContextMenuEvent *event) override;
+    void wheelEvent(QWheelEvent *event) override;
 
 private:
     enum class Drag { None, Create, Move, Resize, Scrub };
@@ -73,6 +75,7 @@ private:
     double m_snap = 0.25;
     double m_playhead = 0.0;
     double m_bpm = 110.0;
+    bool m_lightMode = false;
     Drag m_drag = Drag::None;
     QPoint m_pressPos;
     Note m_origin;

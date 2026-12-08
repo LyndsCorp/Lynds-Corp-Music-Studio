@@ -6,7 +6,10 @@
 #include <QMessageBox>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QSizePolicy>
+#include <QWheelEvent>
 
 #include <algorithm>
 #include <cmath>
@@ -158,7 +161,24 @@ int PianoRoll::noteAt(const QPoint &point) const
 void PianoRoll::paintEvent(QPaintEvent *)
 {
     QPainter p(this);
-    p.fillRect(rect(), QColor("#171d29"));
+    const QColor canvas = m_lightMode ? QColor("#f8fafc") : QColor("#171d29");
+    const QColor naturalRow = m_lightMode ? QColor("#ffffff") : QColor("#202a39");
+    const QColor accidentalRow = m_lightMode ? QColor("#f0f3f8") : QColor("#1b2432");
+    const QColor naturalKey = m_lightMode ? QColor("#ffffff") : QColor("#e4e9f1");
+    const QColor accidentalKey = m_lightMode ? QColor("#dfe6f0") : QColor("#303b4d");
+    const QColor naturalText = m_lightMode ? QColor("#26364d") : QColor("#334155");
+    const QColor accidentalText = m_lightMode ? QColor("#53647d") : QColor("#d4ddeb");
+    const QColor horizontalGrid = m_lightMode ? QColor("#dce4ef") : QColor("#344154");
+    const QColor rulerKeys = m_lightMode ? QColor("#e8edf5") : QColor("#222b3a");
+    const QColor rulerGrid = m_lightMode ? QColor("#f0f4f9") : QColor("#202939");
+    const QColor beatLine = m_lightMode ? QColor("#d4deeb") : QColor("#354256");
+    const QColor barLine = m_lightMode ? QColor("#8596ad") : QColor("#66758c");
+    const QColor rulerText = m_lightMode ? QColor("#34445c") : QColor("#d6e0ef");
+    const QColor selectedEdge = m_lightMode ? QColor("#174f9c") : QColor("#ffffff");
+    const QColor mutedText = m_lightMode ? QColor("#475569") : QColor("#cbd5e1");
+    const QColor playheadColor = m_lightMode ? QColor("#c56b12") : QColor("#ffcf70");
+
+    p.fillRect(rect(), canvas);
     const int gridBottom = kTopMargin + kPitchRows * kRowHeight;
 
     for (int row = 0; row < kPitchRows; ++row) {
@@ -166,24 +186,41 @@ void PianoRoll::paintEvent(QPaintEvent *)
         const int y = kTopMargin + row * kRowHeight;
         const int pc = pitch % 12;
         const bool black = pc == 1 || pc == 3 || pc == 6 || pc == 8 || pc == 10;
-        p.fillRect(QRect(kKeyWidth, y, width() - kKeyWidth, kRowHeight), black ? QColor("#1b2432") : QColor("#202a39"));
-        p.fillRect(QRect(0, y, kKeyWidth - 1, kRowHeight), black ? QColor("#303b4d") : QColor("#e4e9f1"));
-        p.setPen(black ? QColor("#d4ddeb") : QColor("#334155"));
+        p.fillRect(QRect(kKeyWidth, y, width() - kKeyWidth, kRowHeight),
+                   black ? accidentalRow : naturalRow);
+        p.fillRect(QRect(0, y, kKeyWidth - 1, kRowHeight), black ? accidentalKey : naturalKey);
+        p.setPen(black ? accidentalText : naturalText);
         p.drawText(QRect(5, y, kKeyWidth - 10, kRowHeight), Qt::AlignVCenter | Qt::AlignRight, pitchName(pitch));
-        p.setPen(QColor("#344154"));
+        p.setPen(horizontalGrid);
         p.drawLine(kKeyWidth, y, width(), y);
     }
 
-    p.fillRect(QRect(0, 0, kKeyWidth, kTopMargin), QColor("#222b3a"));
-    p.fillRect(QRect(kKeyWidth, 0, width() - kKeyWidth, kTopMargin), QColor("#202939"));
+    p.fillRect(QRect(0, 0, kKeyWidth, kTopMargin), rulerKeys);
+    p.fillRect(QRect(kKeyWidth, 0, width() - kKeyWidth, kTopMargin), rulerGrid);
+    if (m_lightMode) {
+        // Alternating, very light measure bands make the timeline easier to
+        // follow without reducing the contrast of notes or grid lines.
+        const int measureWidth = static_cast<int>(std::lround(4.0 * kBeatWidth));
+        const int measureCount = (width() - kKeyWidth + measureWidth - 1) / measureWidth + 1;
+        for (int measure = 0; measure < measureCount; ++measure) {
+            const int x = kKeyWidth + measure * measureWidth;
+            const int bandWidth = std::min(measureWidth, width() - x);
+            if (bandWidth <= 0)
+                break;
+            const QColor band = measure % 2 == 0 ? QColor("#fbfdff") : QColor("#f1f5fa");
+            p.fillRect(QRect(x, kTopMargin, bandWidth, gridBottom - kTopMargin), band);
+            const QColor rulerBand = measure % 2 == 0 ? QColor("#edf2f8") : QColor("#e5ecf5");
+            p.fillRect(QRect(x, 0, bandWidth, kTopMargin), rulerBand);
+        }
+    }
     const int beatCount = static_cast<int>((width() - kKeyWidth) / kBeatWidth) + 2;
     for (int b = 0; b <= beatCount; ++b) {
         const int x = kKeyWidth + static_cast<int>(std::lround(b * kBeatWidth));
         const bool bar = b % 4 == 0;
-        p.setPen(QPen(bar ? QColor("#66758c") : QColor("#354256"), bar ? 1.5 : 1.0));
+        p.setPen(QPen(bar ? barLine : beatLine, bar ? 1.7 : 1.0));
         p.drawLine(x, kTopMargin, x, gridBottom);
         if (bar) {
-            p.setPen(QColor("#d6e0ef"));
+            p.setPen(rulerText);
             {
                 const int barIndex = b / 4;
                 QString label = QStringLiteral("Compás %1").arg(barIndex + 1);
@@ -203,7 +240,7 @@ void PianoRoll::paintEvent(QPaintEvent *)
             const QRect r = noteRect(note);
             const bool selected = m_selectedNotes.count(i) != 0;
             const QColor fill = note.muted ? QColor("#4b5563") : t->color;
-            QColor edge = selected ? QColor("#ffffff") : (note.muted ? QColor("#9ca3af") : fill.darker(130));
+            QColor edge = selected ? selectedEdge : (note.muted ? QColor("#9ca3af") : fill.darker(130));
             QPen pen(edge, selected ? 2 : 1);
             if (note.muted)
                 pen.setStyle(Qt::DashLine);
@@ -211,7 +248,7 @@ void PianoRoll::paintEvent(QPaintEvent *)
             p.setBrush(fill);
             p.drawRoundedRect(r, 4, 4);
             if (r.width() > 42) {
-                p.setPen(note.muted ? QColor("#cbd5e1") : QColor("#152033"));
+                p.setPen(note.muted ? mutedText : QColor("#152033"));
                 const QString label = pitchName(note.pitch) + (note.muted ? QStringLiteral(" · muda") : QString());
                 p.drawText(r.adjusted(5, 0, -3, 0), Qt::AlignVCenter | Qt::AlignLeft, label);
             }
@@ -219,11 +256,43 @@ void PianoRoll::paintEvent(QPaintEvent *)
     }
 
     const int px = kKeyWidth + static_cast<int>(std::lround(m_playhead * kBeatWidth));
-    p.setPen(QPen(QColor("#ffcf70"), 2));
+    p.setPen(QPen(playheadColor, 2));
     p.drawLine(px, kTopMargin, px, gridBottom);
     p.setPen(Qt::NoPen);
-    p.setBrush(QColor("#ffcf70"));
+    p.setBrush(playheadColor);
     p.drawEllipse(QPoint(px, kTopMargin / 2), 5, 5);
+}
+
+void PianoRoll::wheelEvent(QWheelEvent *event)
+{
+    // The piano roll is a horizontal timeline. Route both mouse-wheel and
+    // touchpad scrolling to its horizontal scrollbar rather than moving the
+    // surrounding page vertically while the pointer is over a measure.
+    QScrollArea *scrollArea = nullptr;
+    for (QWidget *ancestor = parentWidget(); ancestor; ancestor = ancestor->parentWidget()) {
+        scrollArea = qobject_cast<QScrollArea *>(ancestor);
+        if (scrollArea)
+            break;
+    }
+    if (!scrollArea) {
+        event->ignore();
+        return;
+    }
+
+    QScrollBar *bar = scrollArea->horizontalScrollBar();
+    const QPoint pixel = event->pixelDelta();
+    const QPoint angle = event->angleDelta();
+    int amount = 0;
+    if (!pixel.isNull()) {
+        amount = pixel.x() != 0 ? pixel.x() : pixel.y();
+    } else {
+        const int wheelDelta = angle.x() != 0 ? angle.x() : angle.y();
+        amount = (wheelDelta * bar->singleStep()) / 120;
+    }
+
+    if (amount != 0)
+        bar->setValue(bar->value() - amount);
+    event->accept();
 }
 
 void PianoRoll::mousePressEvent(QMouseEvent *event)
