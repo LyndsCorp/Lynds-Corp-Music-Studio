@@ -21,6 +21,7 @@ add_executable(lynds-corp-music-studio
     src/ui/mixer_view.cpp
     src/ui/dialogs.cpp
     src/ui/main_window.cpp
+    src/ui/settings_utils.h
 )
 
 target_include_directories(lynds-corp-music-studio PRIVATE src)
