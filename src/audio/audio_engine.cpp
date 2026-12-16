@@ -1,5 +1,7 @@
 #include "audio/audio_engine.h"
 
+#include "audio/fluid_synth_config.h"
+
 #include <QAudio>
 #include <QAudioDevice>
 #include <QFile>
@@ -114,9 +116,23 @@ AudioEngine::AudioEngine()
     } else {
         format = output.preferredFormat();
         m_outputName = output.description();
-        if (format.sampleRate() <= 0 || format.channelCount() <= 0 ||
-            format.sampleFormat() == QAudioFormat::Unknown) {
-            m_outputError = QStringLiteral("La salida de audio no ofrece un formato compatible.");
+        // FluidSynth's output adapter intentionally handles mono and stereo only.
+        // Do not silently fill just two channels when the device prefers surround.
+        if (format.channelCount() != 1 && format.channelCount() != 2) {
+            QAudioFormat stereo = format;
+            stereo.setChannelCount(2);
+            if (output.isFormatSupported(stereo)) {
+                format = stereo;
+            } else {
+                QAudioFormat mono = format;
+                mono.setChannelCount(1);
+                if (output.isFormatSupported(mono))
+                    format = mono;
+            }
+        }
+        if (format.sampleRate() <= 0 || (format.channelCount() != 1 && format.channelCount() != 2) ||
+            format.sampleFormat() == QAudioFormat::Unknown || !output.isFormatSupported(format)) {
+            m_outputError = QStringLiteral("La salida de audio no ofrece un formato mono o estéreo compatible.");
         } else {
             m_sampleRate = format.sampleRate();
         }
@@ -125,11 +141,10 @@ AudioEngine::AudioEngine()
     m_settings = new_fluid_settings();
     if (!m_settings)
         return;
-    fluid_settings_setnum(m_settings, "synth.sample-rate", static_cast<double>(m_sampleRate));
-    fluid_settings_setnum(m_settings, "synth.gain", 0.72);
-    fluid_settings_setint(m_settings, "synth.polyphony", 512);
-    fluid_settings_setint(m_settings, "synth.reverb.active", 1);
-    fluid_settings_setint(m_settings, "synth.chorus.active", 1);
+    if (!configureSynthSettings(m_settings, static_cast<double>(m_sampleRate), 0.72)) {
+        m_outputError = QStringLiteral("No se pudo configurar FluidSynth.");
+        return;
+    }
     m_synth = new_fluid_synth(m_settings);
     if (!m_synth)
         return;
@@ -219,10 +234,11 @@ void AudioEngine::selectProgram(int channel, int bank, int preset)
         fluid_synth_program_select(m_synth, channel, m_soundFontId, bank, preset);
 }
 
-void AudioEngine::applyTrack(int channel, const Track &track, bool audible)
+bool AudioEngine::applyTrack(int channel, const Track &track, bool audible)
 {
-    selectProgram(channel, track.bank, track.preset);
-    applyTrackSettings(channel, track, audible);
+    if (!m_synth || m_soundFontId < 0)
+        return false;
+    return applySynthTrack(m_synth, m_soundFontId, channel, track, audible);
 }
 
 void AudioEngine::applyTrackSettings(int channel, const Track &track, bool audible)
@@ -237,13 +253,7 @@ void AudioEngine::applyTrackSettings(int channel, const Track &track, bool audib
 
 void AudioEngine::applyEffects(const Effects &effects)
 {
-    if (!m_synth)
-        return;
-    fluid_synth_set_reverb(m_synth, effects.reverbRoom, effects.reverbDamping, effects.reverbWidth,
-                           effects.reverbEnabled ? effects.reverbLevel : 0.0);
-    fluid_synth_set_chorus(m_synth, effects.chorusVoices,
-                           effects.chorusEnabled ? effects.chorusLevel : 0.0,
-                           effects.chorusSpeed, effects.chorusDepth, FLUID_CHORUS_MOD_SINE);
+    applySynthEffects(m_synth, effects);
 }
 
 void AudioEngine::setGain(float gain)

@@ -30,18 +30,25 @@ namespace lcms {
 
 namespace {
 
-QSlider *addSlider(QFormLayout *form, const QString &label, int lo, int hi, int value)
+QSlider *addSlider(QFormLayout *form, const QString &label, int lo, int hi, int value,
+                    double displayScale = 1.0)
 {
     auto *slider = new QSlider(Qt::Horizontal);
     slider->setRange(lo, hi);
     slider->setValue(value);
-    auto *number = new QLabel(QString::number(value));
-    number->setMinimumWidth(36);
+    auto *number = new QLabel;
+    number->setMinimumWidth(42);
+    auto updateNumber = [number, displayScale](int v) {
+        number->setText(displayScale == 1.0
+            ? QString::number(v)
+            : QString::number(static_cast<double>(v) / displayScale, 'f', 2));
+    };
+    updateNumber(value);
     auto *row = new QHBoxLayout;
     row->addWidget(slider, 1);
     row->addWidget(number);
     form->addRow(label, row);
-    QObject::connect(slider, &QSlider::valueChanged, number, [number](int v) { number->setText(QString::number(v)); });
+    QObject::connect(slider, &QSlider::valueChanged, number, updateNumber);
     return slider;
 }
 
@@ -261,7 +268,8 @@ void editEffects(QWidget *parent, const Effects &initial, const std::function<vo
     auto *chorusForm = new QFormLayout;
     chorusLayout->addLayout(chorusForm);
     auto *voices = addSlider(chorusForm, QStringLiteral("Voces"), 0, 8, fx.chorusVoices);
-    auto *clevel = addSlider(chorusForm, QStringLiteral("Cantidad"), 0, 100, static_cast<int>(fx.chorusLevel * 100));
+    auto *clevel = addSlider(chorusForm, QStringLiteral("Cantidad"), 0, 1000,
+                             static_cast<int>(fx.chorusLevel * 100), 100.0);
     auto *speed = addSlider(chorusForm, QStringLiteral("Velocidad"), 10, 500, static_cast<int>(fx.chorusSpeed * 100));
     auto *depth = addSlider(chorusForm, QStringLiteral("Profundidad"), 0, 210, static_cast<int>(fx.chorusDepth * 10));
     layout->addWidget(chorusBox);

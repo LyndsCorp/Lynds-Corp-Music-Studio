@@ -15,6 +15,8 @@
 #include <QLineEdit>
 #include <QMenu>
 #include <QScrollArea>
+#include <QScrollBar>
+#include <QTimer>
 #include <QCheckBox>
 #include <QCloseEvent>
 #include <QDir>
@@ -62,20 +64,44 @@ QPushButton *makeButton(const QString &text, const char *kind = nullptr)
     return button;
 }
 
-// Points tracks that use an instrument missing from the loaded SoundFont to the first available one.
-void sanitizeTracks(Song &song, const std::vector<PresetInfo> &presets)
+// Never rewrite a project's instrument selection just because the current SoundFont lacks it.
+// Preserve the musical intent and report unavailable presets to the user instead.
+QStringList unavailableTrackPresets(const Song &song, const std::vector<PresetInfo> &presets)
 {
-    if (presets.empty())
-        return;
-    for (Track &t : song.tracks) {
-        const bool found = std::any_of(presets.begin(), presets.end(), [&t](const PresetInfo &p) {
-            return p.bank == t.bank && p.preset == t.preset;
+    QStringList unavailable;
+    if (presets.empty()) {
+        for (const Track &track : song.tracks) {
+            unavailable.push_back(QStringLiteral("%1 (banco %2, programa %3)")
+                                      .arg(track.name).arg(track.bank).arg(track.preset));
+        }
+        return unavailable;
+    }
+
+    for (const Track &track : song.tracks) {
+        const bool found = std::any_of(presets.begin(), presets.end(), [&track](const PresetInfo &p) {
+            return p.bank == track.bank && p.preset == track.preset;
         });
         if (!found) {
-            t.bank = presets.front().bank;
-            t.preset = presets.front().preset;
+            unavailable.push_back(QStringLiteral("%1 (banco %2, programa %3)")
+                                      .arg(track.name).arg(track.bank).arg(track.preset));
         }
     }
+    return unavailable;
+}
+
+void warnUnavailableTrackPresets(QWidget *parent, const Song &song,
+                                 const std::vector<PresetInfo> &presets)
+{
+    const QStringList unavailable = unavailableTrackPresets(song, presets);
+    if (unavailable.isEmpty())
+        return;
+
+    QMessageBox::warning(
+        parent, QStringLiteral("Instrumentos no disponibles"),
+        QStringLiteral("El proyecto conserva sus instrumentos originales, pero el SoundFont actual "
+                       "no contiene estos programas. Esas pistas no sonarán hasta cargar un SoundFont "
+                       "que los incluya:\n\n%1")
+            .arg(unavailable.join(QLatin1Char('\n'))));
 }
 
 }  // namespace
@@ -436,6 +462,11 @@ void MainWindow::buildUi()
     rollScroll->setWidget(m_roll);
     rollScroll->setWidgetResizable(false);
     rollScroll->setFrameShape(QFrame::NoFrame);
+    // The full MIDI range is taller than the viewport. Start around the normal
+    // melodic register instead of showing only the very highest MIDI notes.
+    QTimer::singleShot(0, rollScroll, [rollScroll] {
+        rollScroll->verticalScrollBar()->setValue((kHighestPitch - 84) * 15);
+    });
     compLayout->addWidget(rollScroll, 1);
 
     auto *noteRow = new QHBoxLayout;
@@ -514,7 +545,6 @@ void MainWindow::restoreLastSession()
         QString error;
         if (loadSoundFontFile(lastSf, &error)) {
             song.soundFontPath = QFileInfo(lastSf).canonicalFilePath();
-            sanitizeTracks(song, m_presets);
         }
     }
     m_project.replace(song);
@@ -631,7 +661,7 @@ void MainWindow::updateTrackPanel()
             return p.bank == t.bank && p.preset == t.preset;
         });
         m_trackInstrument->setText(it == m_presets.end()
-            ? QStringLiteral("Banco %1 · Programa %2").arg(t.bank).arg(t.preset)
+            ? QStringLiteral("No disponible · Banco %1 · Programa %2").arg(t.bank).arg(t.preset)
             : QStringLiteral("%1 · Banco %2 · Programa %3").arg(it->name).arg(it->bank).arg(it->preset));
         m_trackMute->setChecked(t.muted);
         m_trackSolo->setChecked(t.solo);
@@ -903,11 +933,11 @@ void MainWindow::chooseSoundFont()
         return;
     }
     const QString canonical = QFileInfo(path).canonicalFilePath();
-    m_project.edit(QStringLiteral("Cargar SoundFont"), [canonical, this](Song &s) {
+    m_project.edit(QStringLiteral("Cargar SoundFont"), [canonical](Song &s) {
         s.soundFontPath = canonical;
-        sanitizeTracks(s, m_presets);
         return true;
     });
+    warnUnavailableTrackPresets(this, m_project.song(), m_presets);
     m_settings.setValue(QStringLiteral("lastSoundFontPath"), canonical);
     syncLyndsSettings(m_settings);
     statusBar()->showMessage(QStringLiteral("SoundFont cargado: %1 · %2 instrumentos")
@@ -960,7 +990,6 @@ bool MainWindow::openProjectFile(const QString &path)
         sf2 = m_settings.value(QStringLiteral("lastSoundFontPath")).toString();
     if (!sf2.isEmpty() && QFileInfo::exists(sf2) && loadSoundFontFile(sf2, &error)) {
         song.soundFontPath = QFileInfo(sf2).canonicalFilePath();
-        sanitizeTracks(song, m_presets);
     } else {
         m_audio.unloadSoundFont();
         m_presets.clear();
@@ -969,6 +998,8 @@ bool MainWindow::openProjectFile(const QString &path)
 
     m_currentTrack = 0;
     m_project.replace(song, QFileInfo(path).absoluteFilePath());
+    if (m_audio.hasSoundFont())
+        warnUnavailableTrackPresets(this, m_project.song(), m_presets);
     m_settings.setValue(QStringLiteral("lastProjectPath"), path);
     syncLyndsSettings(m_settings);
     statusBar()->showMessage(QStringLiteral("Proyecto abierto: %1").arg(QFileInfo(path).fileName()), 4000);

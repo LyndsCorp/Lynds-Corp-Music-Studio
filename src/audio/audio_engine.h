@@ -33,7 +33,7 @@ public:
     std::vector<PresetInfo> presets() const;
 
     void selectProgram(int channel, int bank, int preset);
-    void applyTrack(int channel, const Track &track, bool audible);
+    bool applyTrack(int channel, const Track &track, bool audible);
     void applyTrackSettings(int channel, const Track &track, bool audible);
     void applyEffects(const Effects &effects);
     void setGain(float gain);

@@ -1,5 +1,7 @@
 #include "io/exporter.h"
 
+#include "audio/fluid_synth_config.h"
+
 #include <QFile>
 #include <QSaveFile>
 
@@ -350,9 +352,10 @@ bool renderSong(const Song &song, const QString &soundFontPath, const ExportOpti
         error = QStringLiteral("No se pudo crear FluidSynth.");
         return false;
     }
-    fluid_settings_setnum(h.settings, "synth.sample-rate", static_cast<double>(options.sampleRate));
-    fluid_settings_setnum(h.settings, "synth.gain", song.volume);
-    fluid_settings_setint(h.settings, "synth.polyphony", 512);
+    if (!configureSynthSettings(h.settings, static_cast<double>(options.sampleRate), song.volume)) {
+        error = QStringLiteral("No se pudo configurar FluidSynth para la exportación.");
+        return false;
+    }
     h.synth = new_fluid_synth(h.settings);
     if (!h.synth) {
         error = QStringLiteral("No se pudo crear el sintetizador.");
@@ -363,11 +366,7 @@ bool renderSong(const Song &song, const QString &soundFontPath, const ExportOpti
         error = QStringLiteral("FluidSynth no pudo abrir el SoundFont.");
         return false;
     }
-    fluid_synth_set_reverb(h.synth, song.effects.reverbRoom, song.effects.reverbDamping, song.effects.reverbWidth,
-                           song.effects.reverbEnabled ? song.effects.reverbLevel : 0.0);
-    fluid_synth_set_chorus(h.synth, song.effects.chorusVoices,
-                           song.effects.chorusEnabled ? song.effects.chorusLevel : 0.0,
-                           song.effects.chorusSpeed, song.effects.chorusDepth, FLUID_CHORUS_MOD_SINE);
+    applySynthEffects(h.synth, song.effects);
 
     const double rate = options.sampleRate;
     const double framesPerBeat = rate * 60.0 / song.bpm;
@@ -376,11 +375,11 @@ bool renderSong(const Song &song, const QString &soundFontPath, const ExportOpti
     for (std::size_t i = 0; i < song.tracks.size(); ++i) {
         const Track &track = song.tracks[i];
         const int channel = channelForTrack(i);
-        fluid_synth_program_select(h.synth, channel, sfid, track.bank, track.preset);
-        fluid_synth_cc(h.synth, channel, 7, trackAudible(song, i) ? track.volume : 0);
-        fluid_synth_cc(h.synth, channel, 10, track.pan);
-        fluid_synth_cc(h.synth, channel, 91, track.reverbSend);
-        fluid_synth_cc(h.synth, channel, 93, track.chorusSend);
+        if (!applySynthTrack(h.synth, sfid, channel, track, trackAudible(song, i))) {
+            error = QStringLiteral("El SoundFont no contiene el banco %1 / programa %2 de la pista «%3».")
+                        .arg(track.bank).arg(track.preset).arg(track.name);
+            return false;
+        }
         for (const Note &note : track.notes) {
             if (!noteAudible(song, i, note))
                 continue;
@@ -395,6 +394,8 @@ bool renderSong(const Song &song, const QString &soundFontPath, const ExportOpti
         return a.frame != b.frame ? a.frame < b.frame : (!a.on && b.on);
     });
 
+    // Match the transport's minimum/full-bar timeline, then leave room for effect tails.
+    endBeat = std::max(endBeat, songLengthBeats(song));
     const auto total = static_cast<std::int64_t>(std::llround((endBeat * 60.0 / song.bpm + options.tailSeconds) * rate));
     std::vector<float> left;
     std::vector<float> right;
@@ -406,18 +407,26 @@ bool renderSong(const Song &song, const QString &soundFontPath, const ExportOpti
     auto renderUntil = [&](std::int64_t target) {
         while (pos < target) {
             const int n = static_cast<int>(std::min<std::int64_t>(512, target - pos));
-            fluid_synth_write_float(h.synth, n, lb.data(), 0, 1, rb.data(), 0, 1);
+            if (fluid_synth_write_float(h.synth, n, lb.data(), 0, 1, rb.data(), 0, 1) != FLUID_OK)
+                return false;
             left.insert(left.end(), lb.begin(), lb.begin() + n);
             right.insert(right.end(), rb.begin(), rb.begin() + n);
             pos += n;
         }
+        return true;
     };
     for (const RenderEvent &e : events) {
-        renderUntil(std::min(e.frame, total));
+        if (!renderUntil(std::clamp(e.frame, std::int64_t{0}, total))) {
+            error = QStringLiteral("FluidSynth falló durante el renderizado de audio.");
+            return false;
+        }
         if (e.on) fluid_synth_noteon(h.synth, e.channel, e.pitch, e.velocity);
         else fluid_synth_noteoff(h.synth, e.channel, e.pitch);
     }
-    renderUntil(total);
+    if (!renderUntil(total)) {
+        error = QStringLiteral("FluidSynth falló al finalizar el renderizado de audio.");
+        return false;
+    }
 
     out.clear();
     out.reserve(left.size() * static_cast<std::size_t>(options.channels));
@@ -494,6 +503,16 @@ bool exportAudio(const Song &song, const QString &soundFontPath, const QString &
         error = QStringLiteral("Esa profundidad no está disponible para este formato.");
         return false;
     }
+    if (options.sampleRate < 8000 || options.sampleRate > 192000 ||
+        (options.channels != 1 && options.channels != 2) || options.tailSeconds < 0.0 ||
+        !std::isfinite(options.tailSeconds) || song.bpm < 30.0 || song.bpm > 300.0) {
+        error = QStringLiteral("Los parámetros de exportación o el tempo del proyecto no son válidos.");
+        return false;
+    }
+    if (soundFontPath.isEmpty() || !QFile::exists(soundFontPath)) {
+        error = QStringLiteral("No se encuentra el SoundFont asociado al proyecto.");
+        return false;
+    }
     std::vector<float> samples;
     if (!renderSong(song, soundFontPath, options, samples, error))
         return false;
@@ -536,6 +555,12 @@ bool exportMidi(const Song &song, const QString &path, QString &error)
         m.append(static_cast<char>(b));
         return m;
     };
+    auto programChange = [](int status, int program) {
+        QByteArray m;
+        m.append(static_cast<char>(status));
+        m.append(static_cast<char>(program));
+        return m;
+    };
 
     QByteArray midi;
     midi.append("MThd", 4);
@@ -568,7 +593,7 @@ bool exportMidi(const Song &song, const QString &path, QString &error)
         std::vector<Ev> events = {
             {0, message(0xb0 | channel, 0, (track.bank >> 7) & 0x7f), 0},
             {0, message(0xb0 | channel, 32, track.bank & 0x7f), 0},
-            {0, message(0xc0 | channel, track.preset & 0x7f, 0), 1},
+            {0, programChange(0xc0 | channel, track.preset & 0x7f), 1},
             {0, message(0xb0 | channel, 7, volume), 1},
             {0, message(0xb0 | channel, 10, track.pan), 1},
             {0, message(0xb0 | channel, 91, track.reverbSend), 1},

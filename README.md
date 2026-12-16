@@ -38,7 +38,7 @@ FluidR3_GM.sf2
 - Menú contextual con click derecho para cambiar instrumento, aleatorizar, renombrar, duplicar, silenciar, usar Solo o eliminar pistas.
 - Al cambiar de pista con Solo activo, el Solo se desplaza a la pista enfocada.
 - Instrumento, nombre, color y notas independientes por pista.
-- Piano roll con rango de notas Do2–Do7.
+- Piano roll con el rango MIDI completo (0–127) y desplazamiento vertical.
 - Selección múltiple de notas con `Ctrl` + click; otro `Ctrl` + click quita una nota de la selección.
 - Arrastrar una nota seleccionada mueve el grupo completo; también se puede cambiar la duración del grupo desde un borde.
 - Duplicar, borrar, silenciar, cuantizar y cambiar la velocidad de todas las notas seleccionadas.
@@ -59,6 +59,9 @@ FluidR3_GM.sf2
 - Exportar audio WAV estéreo de 16 bits.
 - Exportar MIDI estándar tipo 1.
 - Guardar y abrir proyectos `.lcms`.
+- Especificación completa del formato para que una IA genere proyectos funcionales: `docs/FORMATO-LCMS.md`.
+- Esquema JSON Schema 2020-12 para validar automáticamente los proyectos: `docs/FORMATO-LCMS.schema.json`.
+- Los instrumentos que falten en un SoundFont se conservan y se notifican; LCMS no reemplaza silenciosamente sus programas.
 - Guardado atómico de proyectos para reducir el riesgo de archivos incompletos.
 - Compatibilidad de lectura con proyectos antiguos `.sonora` de la primera versión.
 - Persistencia de sesión: recuerda el último proyecto, el SoundFont, el tamaño/estado de la ventana, el tema y el catálogo de favoritos/etiquetas.
@@ -83,7 +86,7 @@ cmake --build build -j"$(nproc)"
 Ejecutar:
 
 ```bash
-./build/lynds-corp-music-studio
+./lynds-corp-music-studio
 ```
 
 ## Primeros pasos

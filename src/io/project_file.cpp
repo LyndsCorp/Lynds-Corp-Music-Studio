@@ -11,12 +11,143 @@
 #include <QSaveFile>
 
 #include <algorithm>
+#include <cmath>
 
 namespace lcms {
 
 namespace {
 
 constexpr auto kFormatName = "LyndsCorpMusicStudioProject";
+
+bool integerInRange(const QJsonValue &value, int minimum, int maximum)
+{
+    if (!value.isDouble())
+        return false;
+    const double number = value.toDouble();
+    return std::isfinite(number) && std::floor(number) == number &&
+           number >= minimum && number <= maximum;
+}
+
+bool numberInRange(const QJsonValue &value, double minimum, double maximum)
+{
+    if (!value.isDouble())
+        return false;
+    const double number = value.toDouble();
+    return std::isfinite(number) && number >= minimum && number <= maximum;
+}
+
+bool isCanonicalHexColor(const QJsonValue &value)
+{
+    if (!value.isString())
+        return false;
+    const QString color = value.toString();
+    if (color.size() != 7 || color.front() != QLatin1Char('#'))
+        return false;
+    for (qsizetype i = 1; i < color.size(); ++i) {
+        const ushort ch = color.at(i).unicode();
+        const bool digit = ch >= '0' && ch <= '9';
+        const bool lowerHex = ch >= 'a' && ch <= 'f';
+        const bool upperHex = ch >= 'A' && ch <= 'F';
+        if (!digit && !lowerHex && !upperHex)
+            return false;
+    }
+    return true;
+}
+
+bool validateV2Project(const QJsonObject &root, QString &error)
+{
+    if (!numberInRange(root.value(QStringLiteral("bpm")), 30.0, 300.0) ||
+        !numberInRange(root.value(QStringLiteral("volume")), 0.0, 1.0) ||
+        !root.value(QStringLiteral("loop")).isBool() ||
+        !root.value(QStringLiteral("soundfontRelative")).isString() ||
+        !root.value(QStringLiteral("soundfontAbsolute")).isString() ||
+        !root.value(QStringLiteral("effects")).isObject() ||
+        !root.value(QStringLiteral("tracks")).isArray() ||
+        !root.value(QStringLiteral("barNames")).isArray()) {
+        error = QStringLiteral("El proyecto LCMS v2 no contiene todos los campos principales o tienen tipos incorrectos.");
+        return false;
+    }
+
+    const QJsonObject effects = root.value(QStringLiteral("effects")).toObject();
+    if (!effects.value(QStringLiteral("reverbEnabled")).isBool() ||
+        !numberInRange(effects.value(QStringLiteral("reverbRoom")), 0.0, 1.0) ||
+        !numberInRange(effects.value(QStringLiteral("reverbDamping")), 0.0, 1.0) ||
+        !numberInRange(effects.value(QStringLiteral("reverbWidth")), 0.0, 100.0) ||
+        !numberInRange(effects.value(QStringLiteral("reverbLevel")), 0.0, 1.0) ||
+        !effects.value(QStringLiteral("chorusEnabled")).isBool() ||
+        !integerInRange(effects.value(QStringLiteral("chorusVoices")), 0, 8) ||
+        !numberInRange(effects.value(QStringLiteral("chorusLevel")), 0.0, 10.0) ||
+        !numberInRange(effects.value(QStringLiteral("chorusSpeed")), 0.1, 5.0) ||
+        !numberInRange(effects.value(QStringLiteral("chorusDepth")), 0.0, 21.0)) {
+        error = QStringLiteral("El objeto «effects» contiene campos ausentes o valores fuera de rango.");
+        return false;
+    }
+
+    const QJsonArray tracks = root.value(QStringLiteral("tracks")).toArray();
+    if (tracks.isEmpty() || tracks.size() > kMaxTracks) {
+        error = QStringLiteral("Un proyecto LCMS v2 debe contener entre 1 y 15 pistas.");
+        return false;
+    }
+    for (qsizetype i = 0; i < tracks.size(); ++i) {
+        if (!tracks.at(i).isObject()) {
+            error = QStringLiteral("La pista %1 no es un objeto válido.").arg(i + 1);
+            return false;
+        }
+        const QJsonObject track = tracks.at(i).toObject();
+        const QJsonValue preset = track.contains(QStringLiteral("preset"))
+            ? track.value(QStringLiteral("preset")) : track.value(QStringLiteral("program"));
+        if (!track.value(QStringLiteral("name")).isString() ||
+            track.value(QStringLiteral("name")).toString().trimmed().isEmpty() ||
+            !integerInRange(track.value(QStringLiteral("bank")), 0, 16383) ||
+            !integerInRange(preset, 0, 127) ||
+            !isCanonicalHexColor(track.value(QStringLiteral("color"))) ||
+            !integerInRange(track.value(QStringLiteral("volume")), 0, 127) ||
+            !integerInRange(track.value(QStringLiteral("pan")), 0, 127) ||
+            !integerInRange(track.value(QStringLiteral("reverbSend")), 0, 127) ||
+            !integerInRange(track.value(QStringLiteral("chorusSend")), 0, 127) ||
+            !track.value(QStringLiteral("muted")).isBool() ||
+            !track.value(QStringLiteral("solo")).isBool() ||
+            !track.value(QStringLiteral("notes")).isArray()) {
+            error = QStringLiteral("La pista %1 contiene campos ausentes, tipos incorrectos o valores fuera de rango.")
+                        .arg(i + 1);
+            return false;
+        }
+
+        const QJsonArray notes = track.value(QStringLiteral("notes")).toArray();
+        for (qsizetype n = 0; n < notes.size(); ++n) {
+            if (!notes.at(n).isObject()) {
+                error = QStringLiteral("La nota %1 de la pista %2 no es un objeto válido.").arg(n + 1).arg(i + 1);
+                return false;
+            }
+            const QJsonObject note = notes.at(n).toObject();
+            if (!integerInRange(note.value(QStringLiteral("pitch")), 0, 127) ||
+                !numberInRange(note.value(QStringLiteral("start")), 0.0, 4096.0) ||
+                !numberInRange(note.value(QStringLiteral("length")), 0.0625, 256.0) ||
+                !integerInRange(note.value(QStringLiteral("velocity")), 1, 127) ||
+                !note.value(QStringLiteral("muted")).isBool()) {
+                error = QStringLiteral("La nota %1 de la pista %2 contiene campos ausentes o valores fuera de rango.")
+                            .arg(n + 1).arg(i + 1);
+                return false;
+            }
+        }
+    }
+
+    const QJsonArray barNames = root.value(QStringLiteral("barNames")).toArray();
+    for (qsizetype i = 0; i < barNames.size(); ++i) {
+        if (!barNames.at(i).isObject()) {
+            error = QStringLiteral("La etiqueta de compás %1 no es un objeto válido.").arg(i + 1);
+            return false;
+        }
+        const QJsonObject bar = barNames.at(i).toObject();
+        if (!integerInRange(bar.value(QStringLiteral("bar")), 0, 1000000) ||
+            !bar.value(QStringLiteral("name")).isString() ||
+            bar.value(QStringLiteral("name")).toString().trimmed().isEmpty()) {
+            error = QStringLiteral("La etiqueta de compás %1 contiene campos incorrectos.").arg(i + 1);
+            return false;
+        }
+    }
+    return true;
+}
 
 Effects readEffects(const QJsonObject &fx)
 {
@@ -38,8 +169,12 @@ Track readTrack(const QJsonObject &o)
 {
     Track t;
     t.name = o.value(QStringLiteral("name")).toString(QStringLiteral("Pista"));
-    t.bank = std::max(0, o.value(QStringLiteral("bank")).toInt());
-    t.preset = std::max(0, o.value(QStringLiteral("preset")).toInt());
+    t.bank = std::clamp(o.value(QStringLiteral("bank")).toInt(), 0, 16383);
+    // Older AI-authored projects commonly used "program" for the GM preset.
+    // "preset" is the canonical LCMS field; accept "program" as a compatible alias.
+    const QJsonValue presetValue = o.contains(QStringLiteral("preset"))
+        ? o.value(QStringLiteral("preset")) : o.value(QStringLiteral("program"));
+    t.preset = std::clamp(presetValue.toInt(), 0, 127);
     const QColor color(o.value(QStringLiteral("color")).toString());
     if (color.isValid())
         t.color = color;
@@ -87,6 +222,23 @@ bool readProjectFile(const QString &path, Song &song, QString &soundFontPath, QS
         error = QStringLiteral("Este archivo no parece un proyecto de Lynds Corp Music Studio.");
         return false;
     }
+
+    // Files created before the version field was written are treated as v2.
+    // Explicit versions must be supported; never silently parse a future schema.
+    if (!legacy && root.contains(QStringLiteral("version"))) {
+        const QJsonValue versionValue = root.value(QStringLiteral("version"));
+        if (!integerInRange(versionValue, 2, 2)) {
+            error = QStringLiteral("Versión de proyecto LCMS no compatible. Esta versión admite la versión 2.");
+            return false;
+        }
+    }
+    if (!legacy && root.contains(QStringLiteral("tracks")) &&
+        !root.value(QStringLiteral("tracks")).isArray()) {
+        error = QStringLiteral("El campo «tracks» debe ser una lista de pistas.");
+        return false;
+    }
+    if (!legacy && root.contains(QStringLiteral("version")) && !validateV2Project(root, error))
+        return false;
 
     const QDir dir = QFileInfo(path).absoluteDir();
     const QString relative = root.value(QStringLiteral("soundfontRelative")).toString();

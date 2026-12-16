@@ -11,8 +11,8 @@
 
 namespace lcms {
 
-constexpr int kLowestPitch = 36;
-constexpr int kHighestPitch = 96;
+constexpr int kLowestPitch = 0;
+constexpr int kHighestPitch = 127;
 constexpr int kMaxTracks = 15;
 constexpr int kPreviewChannel = 9;   // MIDI channel 10 stays free for SoundFont auditioning
 constexpr int kTicksPerBeat = 480;

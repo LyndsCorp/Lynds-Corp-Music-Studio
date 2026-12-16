@@ -10,7 +10,8 @@ Transport::Transport(AudioEngine &audio, Project &project, QObject *parent)
     : QObject(parent), m_audio(audio), m_project(project)
 {
     m_timer.setTimerType(Qt::PreciseTimer);
-    m_timer.setInterval(15);
+    // A shorter precise timer reduces the event quantisation of real-time playback.
+    m_timer.setInterval(4);
     connect(&m_timer, &QTimer::timeout, this, &Transport::tick);
 }
 
@@ -25,6 +26,12 @@ void Transport::startAt(double beat)
 {
     const Song &song = m_project.song();
     m_audio.allSoundsOff();
+    m_audio.setGain(static_cast<float>(song.volume));
+    m_audio.applyEffects(song.effects);
+    // Re-apply programs and channel controllers whenever playback starts or seeks.
+    // This keeps the live synth aligned with the current project and SoundFont.
+    for (std::size_t t = 0; t < song.tracks.size(); ++t)
+        m_audio.applyTrack(channelForTrack(t), song.tracks[t], trackAudible(song, t));
     m_startBeat = beat;
     m_lastBeat = beat;
     m_clock.restart();
@@ -45,8 +52,6 @@ void Transport::play()
     const Song &song = m_project.song();
     if (m_pausedAt >= songLengthBeats(song) - 1e-4)
         m_pausedAt = 0.0;
-    m_audio.setGain(static_cast<float>(song.volume));
-    m_audio.applyEffects(song.effects);
     m_playing = true;
     startAt(m_pausedAt);
     m_timer.start();
@@ -125,16 +130,23 @@ void Transport::tick()
         return;
     }
 
+    // Process note-offs before note-ons at the same musical instant. This matches the
+    // offline renderer and prevents a boundary note-off from cutting a newly started note.
     for (std::size_t t = 0; t < song.tracks.size(); ++t) {
         const int channel = channelForTrack(t);
         for (const Note &note : song.tracks[t].notes) {
             if (!noteAudible(song, t, note))
                 continue;
             const double off = note.start + note.length;
-            if (note.start > m_lastBeat && note.start <= beat)
-                m_audio.noteOn(channel, note.pitch, note.velocity);
             if (off > m_lastBeat && off <= beat)
                 m_audio.noteOff(channel, note.pitch);
+        }
+    }
+    for (std::size_t t = 0; t < song.tracks.size(); ++t) {
+        const int channel = channelForTrack(t);
+        for (const Note &note : song.tracks[t].notes) {
+            if (noteAudible(song, t, note) && note.start > m_lastBeat && note.start <= beat)
+                m_audio.noteOn(channel, note.pitch, note.velocity);
         }
     }
     m_lastBeat = beat;
