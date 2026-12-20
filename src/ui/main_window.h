@@ -113,7 +113,9 @@ private:
     QCheckBox *m_lightMode = nullptr;
     QComboBox *m_snap = nullptr;
     QComboBox *m_rollMode = nullptr;
+    QComboBox *m_noteNaming = nullptr;
     QWidget *m_rollOverlay = nullptr;
+    QWidget *m_rollTimeOverlay = nullptr;
     PianoRoll *m_roll = nullptr;
     MixerView *m_mixer = nullptr;
 };

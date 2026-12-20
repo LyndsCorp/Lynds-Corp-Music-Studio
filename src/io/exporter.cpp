@@ -573,16 +573,12 @@ int whiteKeysBefore(int pitch, int low)
 }
 
 QImage renderPianoVideoFrame(const Song &song, double beat, const QString &title,
-                             int width, int height)
+                             int width, int height, bool chromaticSolfeggio)
 {
-    int lowPitch = 21;   // A0
-    int highPitch = 108; // C8
-    for (const Track &track : song.tracks) {
-        for (const Note &note : track.notes) {
-            lowPitch = std::min(lowPitch, note.pitch);
-            highPitch = std::max(highPitch, note.pitch);
-        }
-    }
+    // Keep a consistent 88-key piano (A0-C8) so every frame uses the same
+    // keyboard geometry and every falling note remains aligned with its key.
+    constexpr int lowPitch = 21;   // A0
+    constexpr int highPitch = 108; // C8
     constexpr double pixelsPerBeat = 58.0;
     const int keyboardHeight = std::max(90, height / 7);
     const int keyboardY = height - keyboardHeight;
@@ -599,10 +595,14 @@ QImage renderPianoVideoFrame(const Song &song, double beat, const QString &title
     auto pitchGeometry = [&](int pitch) {
         pitch = std::clamp(pitch, lowPitch, highPitch);
         const bool black = blackKey(pitch);
+        const int whiteIndex = whiteKeysBefore(pitch, lowPitch);
+        // whiteIndex is the index of the white key immediately to the right
+        // of this black key. Centre the black key halfway between the two
+        // neighbouring white-key centres (whose visible width is 0.94 keys).
+        const double w = black ? whiteWidth * 0.62 : whiteWidth * 0.94;
         const double x = black
-            ? left + (static_cast<double>(whiteKeysBefore(pitch, lowPitch)) - 0.32) * whiteWidth
-            : left + static_cast<double>(whiteKeysBefore(pitch, lowPitch)) * whiteWidth;
-        const double w = black ? whiteWidth * 0.64 : whiteWidth * 0.96;
+            ? left + (static_cast<double>(whiteIndex) - 0.34) * whiteWidth
+            : left + static_cast<double>(whiteIndex) * whiteWidth;
         return std::pair<double, double>{x, w};
     };
 
@@ -639,6 +639,18 @@ QImage renderPianoVideoFrame(const Song &song, double beat, const QString &title
                          Qt::AlignRight | Qt::AlignVCenter, QString::number(static_cast<int>(barBeat / 4.0) + 1));
     }
 
+    // Continue the keyboard's white-key divisions into the falling-note area.
+    // Octave boundaries are slightly stronger so long passages remain readable.
+    for (int pitch = lowPitch; pitch <= highPitch; ++pitch) {
+        if (blackKey(pitch))
+            continue;
+        const int whiteIndex = whiteKeysBefore(pitch, lowPitch);
+        const int x = static_cast<int>(std::lround(left + whiteIndex * whiteWidth));
+        const bool octaveBoundary = pitch % 12 == 0;
+        painter.setPen(QPen(QColor(160, 181, 211, octaveBoundary ? 44 : 17), 1));
+        painter.drawLine(x, 42, x, keyboardY);
+    }
+
     std::vector<QColor> activeColors(static_cast<std::size_t>(highPitch - lowPitch + 1));
     painter.save();
     painter.setClipRect(QRect(left, 42, right - left, keyboardY - 42));
@@ -664,14 +676,18 @@ QImage renderPianoVideoFrame(const Song &song, double beat, const QString &title
             fill.setAlpha(232);
             painter.setBrush(fill);
             painter.setPen(QPen(fill.lighter(155), 1.2));
-            painter.drawRoundedRect(QRectF(x + 1.0, top, std::max(3.0, w - 2.0), bottom - top - 1.0),
-                                    std::max(2.0, w * 0.12), std::max(2.0, w * 0.12));
-            if (bottom - top > 42.0 && w > 17.0) {
+            painter.drawRoundedRect(
+                QRectF(x + 1.0, top, std::max(3.0, w - 2.0), bottom - top - 1.0),
+                std::max(2.0, w * 0.12), std::max(2.0, w * 0.12));
+            if (bottom - top > 42.0 && w > 10.0) {
                 painter.setPen(QColor("#111827"));
-                QFont noteFont(QStringLiteral("Noto Sans"), std::max(7, height / 100));
+                QFont noteFont(QStringLiteral("Noto Sans"), std::max(6, height / 115));
                 painter.setFont(noteFont);
-                painter.drawText(QRectF(x + 1.0, top + 2.0, w - 2.0, 18.0),
-                                 Qt::AlignHCenter | Qt::AlignVCenter, pitchName(note.pitch));
+                QString label = pitchName(note.pitch, chromaticSolfeggio);
+                if (w < 25.0)
+                    label.chop(1); // Fit the syllable into black and narrow white-key notes.
+                painter.drawText(QRectF(x + 0.5, top + 2.0, std::max(2.0, w - 1.0), 18.0),
+                                 Qt::AlignHCenter | Qt::AlignVCenter, label);
             }
         }
     }
@@ -683,15 +699,18 @@ QImage renderPianoVideoFrame(const Song &song, double beat, const QString &title
             continue;
         const auto [x, w] = pitchGeometry(pitch);
         const QColor active = activeColors[pitch - lowPitch];
-        painter.setBrush(active.isValid() ? active.lighter(150) : QColor("#edf2f7"));
-        painter.setPen(QPen(QColor("#68778c"), 1));
+        // A coloured note-on must remain obvious on white keys too; lightening
+        // the track colour made active naturals almost indistinguishable from idle keys.
+        painter.setBrush(active.isValid() ? active : QColor("#edf2f7"));
+        painter.setPen(QPen(active.isValid() ? active.darker(135) : QColor("#68778c"), 1));
         painter.drawRoundedRect(QRectF(x, keyboardY, w, keyboardHeight - 2), 1.5, 1.5);
         if (pitch % 12 == 0) {
-            painter.setPen(QColor("#38465b"));
+            painter.setPen(active.isValid() ? QColor("#101827") : QColor("#38465b"));
             QFont keyFont(QStringLiteral("Noto Sans"), std::max(7, height / 105));
             painter.setFont(keyFont);
             painter.drawText(QRectF(x + 1, keyboardY + keyboardHeight - 23, w - 2, 18),
-                             Qt::AlignHCenter | Qt::AlignVCenter, pitchName(pitch));
+                             Qt::AlignHCenter | Qt::AlignVCenter,
+                             pitchName(pitch, chromaticSolfeggio));
         }
     }
     const int blackHeight = static_cast<int>(keyboardHeight * 0.64);
@@ -700,8 +719,8 @@ QImage renderPianoVideoFrame(const Song &song, double beat, const QString &title
             continue;
         const auto [x, w] = pitchGeometry(pitch);
         const QColor active = activeColors[pitch - lowPitch];
-        painter.setBrush(active.isValid() ? active.darker(110) : QColor("#141c29"));
-        painter.setPen(QPen(QColor("#080d15"), 1));
+        painter.setBrush(active.isValid() ? active.lighter(118) : QColor("#141c29"));
+        painter.setPen(QPen(active.isValid() ? active.lighter(155) : QColor("#080d15"), 1));
         painter.drawRoundedRect(QRectF(x, keyboardY, w, blackHeight), 1.5, 1.5);
     }
 
@@ -973,7 +992,8 @@ bool exportPianoVideo(const Song &song, const QString &soundFontPath, const QStr
 
         const double seconds = static_cast<double>(frameIndex) / options.framesPerSecond;
         const double beat = seconds * song.bpm / 60.0;
-        const QImage image = renderPianoVideoFrame(song, beat, videoTitle, options.width, options.height);
+        const QImage image = renderPianoVideoFrame(song, beat, videoTitle, options.width, options.height,
+                                                   options.chromaticSolfeggio);
         const qint64 frameBytes = static_cast<qint64>(image.bytesPerLine()) * image.height();
         if (process.write(reinterpret_cast<const char *>(image.constBits()), frameBytes) != frameBytes) {
             process.kill();
@@ -1102,7 +1122,7 @@ bool exportMidi(const Song &song, const QString &path, QString &error)
 }
 
 bool exportNotesCsv(const Song &song, const std::vector<PresetInfo> &presets,
-                    const QString &path, QString &error)
+                    const QString &path, bool chromaticSolfeggio, QString &error)
 {
     auto quote = [](QString v) {
         v.replace(QLatin1Char('"'), QStringLiteral("\"\""));
@@ -1119,7 +1139,7 @@ bool exportNotesCsv(const Song &song, const std::vector<PresetInfo> &presets,
             ? QStringLiteral("Banco %1 / Programa %2").arg(track.bank).arg(track.preset) : it->name;
         for (const Note &n : track.notes) {
             const QStringList columns = {
-                quote(track.name), quote(instrument), quote(pitchName(n.pitch)),
+                quote(track.name), quote(instrument), quote(pitchName(n.pitch, chromaticSolfeggio)),
                 QString::number(n.start, 'f', 4), QString::number(n.length, 'f', 4),
                 QString::number(beatsToSeconds(n.start, song.bpm), 'f', 4),
                 QString::number(beatsToSeconds(n.length, song.bpm), 'f', 4),

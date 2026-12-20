@@ -98,12 +98,17 @@ inline double songLengthBeats(const Song &song)
 
 inline double beatsToSeconds(double beats, double bpm) { return beats * 60.0 / bpm; }
 
-inline QString pitchName(int midiPitch)
+inline QString pitchName(int midiPitch, bool chromaticSolfeggio = false)
 {
-    static const char *const names[] = {"Do", "Do♯", "Re", "Re♯", "Mi", "Fa",
-                                        "Fa♯", "Sol", "Sol♯", "La", "La♯", "Si"};
+    // Chromatic solfège names the raised notes Di, Ri, Fi, Si and Li.
+    // Si intentionally appears twice: G♯ and the natural B note both use Si.
+    static const char *const standardNames[] = {
+        "Do", "Do♯", "Re", "Re♯", "Mi", "Fa", "Fa♯", "Sol", "Sol♯", "La", "La♯", "Si"};
+    static const char *const chromaticNames[] = {
+        "Do", "Di", "Re", "Ri", "Mi", "Fa", "Fi", "Sol", "Si", "La", "Li", "Si"};
     const int pitchClass = ((midiPitch % 12) + 12) % 12;
     const int octave = midiPitch / 12 - 1;
+    const char *const *names = chromaticSolfeggio ? chromaticNames : standardNames;
     return QString::fromUtf8(names[pitchClass]) + QString::number(octave);
 }
 

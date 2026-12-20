@@ -40,7 +40,8 @@ FluidR3_GM.sf2
 - Instrumento, nombre, color y notas independientes por pista.
 - Piano roll con el rango MIDI completo (0–127) y desplazamiento vertical.
 - Los nombres de las notas permanecen fijos a la izquierda aunque avances horizontalmente por la canción.
-- Vista vertical opcional: el tiempo avanza hacia abajo y el teclado de piano permanece visible en la parte inferior.
+- Vista vertical opcional: el tiempo avanza hacia abajo; la regla de compases permanece fija a la izquierda y el teclado de piano permanece fijo en la parte inferior, incluso al desplazarse. Las teclas blancas y negras tienen su anchura y posición reales; la vista se centra en el registro de la pista activa y muestra entre cuatro y ocho octavas según el rango utilizado.
+- Selector de nomenclatura: notación habitual con sostenidos (Fa♯) o solfeo cromático (Do, Di, Re, Ri, Mi, Fa, Fi, Sol, Si, La, Li, Si). En esta segunda nomenclatura, Sol♯ y la nota natural Si comparten el nombre Si. La preferencia se aplica al teclado, al editor, al panel de nota y a las exportaciones CSV/vídeo, y se recuerda entre sesiones.
 - Selección múltiple de notas con `Ctrl` + click; otro `Ctrl` + click quita una nota de la selección.
 - Arrastrar una nota seleccionada mueve el grupo completo; también se puede cambiar la duración del grupo desde un borde.
 - Duplicar, borrar, silenciar, cuantizar y cambiar la velocidad de todas las notas seleccionadas.
@@ -60,7 +61,7 @@ FluidR3_GM.sf2
 
 - Exportar audio WAV, AIFF, AU, FLAC y PCM crudo.
 - Exportar MP3 con bitrate seleccionable y etiquetas ID3 (título, artista, álbum, año, género y comentario), además de portada incrustada.
-- Exportar vídeo MP4 estilo piano visualizer: las notas caen sobre un teclado de 88 teclas y el audio queda sincronizado (1280×720, 30 FPS).
+- Exportar vídeo MP4 estilo piano visualizer: las notas caen alineadas con las teclas reales de un piano de 88 teclas, con guías de octava y resaltado visible tanto en teclas blancas como negras; el audio queda sincronizado (1280×720, 30 FPS).
 - Exportar MIDI estándar tipo 1.
 - Guardar y abrir proyectos `.lcms`.
 - Especificación completa del formato para que una IA genere proyectos funcionales: `docs/FORMATO-LCMS.md`.
@@ -68,7 +69,7 @@ FluidR3_GM.sf2
 - Los instrumentos que falten en un SoundFont se conservan y se notifican; LCMS no reemplaza silenciosamente sus programas.
 - Guardado atómico de proyectos para reducir el riesgo de archivos incompletos.
 - Compatibilidad de lectura con proyectos antiguos `.sonora` de la primera versión.
-- Persistencia de sesión: recuerda el último proyecto, el SoundFont, el tamaño/estado de la ventana, el tema y el catálogo de favoritos/etiquetas.
+- Persistencia de sesión: recuerda el último proyecto, el SoundFont, el tamaño/estado de la ventana, el tema, la nomenclatura de notas y el catálogo de favoritos/etiquetas.
 - Tema claro y oscuro.
 
 ## Dependencias en Debian / Ubuntu / LyndsOS

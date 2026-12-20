@@ -114,6 +114,7 @@ public:
     {
         setFocusPolicy(Qt::NoFocus);
         setAttribute(Qt::WA_OpaquePaintEvent, false);
+        setAttribute(Qt::WA_TransparentForMouseEvents, true);
         m_scrollArea->viewport()->installEventFilter(this);
         connect(m_scrollArea->horizontalScrollBar(), &QScrollBar::valueChanged,
                 this, [this] { syncPosition(); });
@@ -169,6 +170,61 @@ private:
     QScrollArea *m_scrollArea = nullptr;
 };
 
+class PianoTimeRulerOverlay final : public QWidget {
+public:
+    PianoTimeRulerOverlay(PianoRoll *roll, QScrollArea *scrollArea)
+        : QWidget(scrollArea->viewport()), m_roll(roll), m_scrollArea(scrollArea)
+    {
+        setFocusPolicy(Qt::NoFocus);
+        setAttribute(Qt::WA_TransparentForMouseEvents, true);
+        setAttribute(Qt::WA_OpaquePaintEvent, false);
+        m_scrollArea->viewport()->installEventFilter(this);
+        connect(m_scrollArea->verticalScrollBar(), &QScrollBar::valueChanged,
+                this, [this] { syncPosition(); });
+        connect(m_scrollArea->verticalScrollBar(), &QScrollBar::rangeChanged,
+                this, [this] { syncPosition(); });
+        connect(m_roll, &PianoRoll::extentChanged, this, [this] { syncPosition(); });
+        connect(m_roll, &PianoRoll::rulerChanged, this, [this] { update(); });
+        syncPosition();
+    }
+
+    void syncPosition()
+    {
+        if (!m_roll || !m_scrollArea)
+            return;
+        if (!m_roll->verticalMode()) {
+            hide();
+            return;
+        }
+        QWidget *viewport = m_scrollArea->viewport();
+        const int visibleHeight = std::max(0, viewport->height() - m_roll->keyboardOverlayHeight());
+        setGeometry(0, 0, m_roll->timeRulerOverlayWidth(), visibleHeight);
+        show();
+        raise();
+        update();
+    }
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        if (watched == m_scrollArea->viewport() && event->type() == QEvent::Resize)
+            syncPosition();
+        return QWidget::eventFilter(watched, event);
+    }
+
+    void paintEvent(QPaintEvent *) override
+    {
+        if (!m_roll || !m_roll->verticalMode())
+            return;
+        QPainter painter(this);
+        m_roll->paintVerticalTimeRuler(painter, m_scrollArea->verticalScrollBar()->value(), height());
+    }
+
+private:
+    PianoRoll *m_roll = nullptr;
+    QScrollArea *m_scrollArea = nullptr;
+};
+
 }  // namespace
 
 MainWindow::MainWindow()
@@ -203,6 +259,8 @@ MainWindow::MainWindow()
     m_roll->setLightMode(lightTheme);
     if (m_rollOverlay)
         m_rollOverlay->update();
+    if (m_rollTimeOverlay)
+        m_rollTimeOverlay->update();
 
     restoreLastSession();
     refreshAll();
@@ -295,6 +353,8 @@ void MainWindow::buildUi()
             m_roll->setLightMode(light);
         if (m_rollOverlay)
             m_rollOverlay->update();
+        if (m_rollTimeOverlay)
+            m_rollTimeOverlay->update();
         m_settings.setValue(QStringLiteral("lightTheme"), light);
         syncLyndsSettings(m_settings);
     });
@@ -533,10 +593,24 @@ void MainWindow::buildUi()
     m_rollMode->addItem(QStringLiteral("Horizontal · piano roll"), false);
     m_rollMode->addItem(QStringLiteral("Vertical · teclado"), true);
     rollToolbar->addWidget(m_rollMode);
+    rollToolbar->addSpacing(12);
+    rollToolbar->addWidget(new QLabel(QStringLiteral("Nombres:")));
+    m_noteNaming = new QComboBox;
+    m_noteNaming->addItem(QStringLiteral("Sostenidos · Do♯, Re♯, Fa♯…"), false);
+    m_noteNaming->addItem(QStringLiteral("Solfeo cromático · Di, Ri, Fi…"), true);
+    m_noteNaming->setToolTip(QStringLiteral(
+        "Solfeo cromático: los sostenidos se llaman Di, Ri, Fi, Si y Li. "
+        "Si aparece dos veces: para Sol♯ y para la nota natural Si."));
+    const bool useChromaticNames =
+        m_settings.value(QStringLiteral("noteNaming"), QStringLiteral("standard")).toString()
+        == QStringLiteral("chromatic");
+    m_noteNaming->setCurrentIndex(useChromaticNames ? 1 : 0);
+    rollToolbar->addWidget(m_noteNaming);
     rollToolbar->addStretch(1);
     compLayout->addLayout(rollToolbar);
 
     m_roll = new PianoRoll(m_project);
+    m_roll->setAlternativeNoteNames(m_noteNaming->currentData().toBool());
     auto *rollScroll = new QScrollArea;
     rollScroll->setWidget(m_roll);
     rollScroll->setWidgetResizable(false);
@@ -547,6 +621,18 @@ void MainWindow::buildUi()
         rollScroll->verticalScrollBar()->setValue((kHighestPitch - 84) * 15);
     });
     m_rollOverlay = new PianoKeyboardOverlay(m_roll, rollScroll);
+    m_rollTimeOverlay = new PianoTimeRulerOverlay(m_roll, rollScroll);
+    connect(m_noteNaming, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int index) {
+        const bool chromatic = m_noteNaming->itemData(index).toBool();
+        m_settings.setValue(QStringLiteral("noteNaming"),
+                            chromatic ? QStringLiteral("chromatic") : QStringLiteral("standard"));
+        m_roll->setAlternativeNoteNames(chromatic);
+        if (m_rollOverlay)
+            m_rollOverlay->update();
+        if (m_rollTimeOverlay)
+            m_rollTimeOverlay->update();
+        updateNotePanel();
+    });
     connect(m_rollMode, qOverload<int>(&QComboBox::currentIndexChanged), this,
             [this, rollScroll](int index) {
         const bool vertical = m_rollMode->itemData(index).toBool();
@@ -779,7 +865,7 @@ void MainWindow::updateNotePanel()
                                     .arg(selectedCount));
         } else {
             m_noteInfo->setText(QStringLiteral("%1%2 · inicio %3 s · duración %4 s")
-                                    .arg(pitchName(n.pitch))
+                                    .arg(pitchName(n.pitch, m_noteNaming && m_noteNaming->currentData().toBool()))
                                     .arg(n.muted ? QStringLiteral(" (silenciada)") : QString())
                                     .arg(beatsToSeconds(n.start, song.bpm), 0, 'f', 2)
                                     .arg(beatsToSeconds(n.length, song.bpm), 0, 'f', 2));
@@ -1189,6 +1275,7 @@ void MainWindow::exportVideoDialog()
         path += QStringLiteral(".mp4");
 
     VideoExportOptions options;
+    options.chromaticSolfeggio = m_noteNaming && m_noteNaming->currentData().toBool();
     QProgressDialog progress(QStringLiteral("Renderizando las notas y el audio…"),
                              QStringLiteral("Cancelar"), 0, 100, this);
     progress.setWindowTitle(QStringLiteral("Exportar vídeo de piano"));
@@ -1246,7 +1333,8 @@ void MainWindow::exportCsvDialog()
     if (!path.endsWith(QStringLiteral(".csv"), Qt::CaseInsensitive))
         path += QStringLiteral(".csv");
     QString error;
-    if (!exportNotesCsv(m_project.song(), m_presets, path, error)) {
+    if (!exportNotesCsv(m_project.song(), m_presets, path,
+                        m_noteNaming && m_noteNaming->currentData().toBool(), error)) {
         QMessageBox::critical(this, QStringLiteral("No se pudo exportar"), error);
         return;
     }

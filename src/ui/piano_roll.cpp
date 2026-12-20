@@ -1,6 +1,7 @@
 #include "ui/piano_roll.h"
 
 #include <QContextMenuEvent>
+#include <QFont>
 #include <QKeyEvent>
 #include <QMenu>
 #include <QMessageBox>
@@ -13,6 +14,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace lcms {
 
@@ -29,6 +31,21 @@ bool isBlackKey(int pitch)
 {
     const int pc = ((pitch % 12) + 12) % 12;
     return pc == 1 || pc == 3 || pc == 6 || pc == 8 || pc == 10;
+}
+
+int whiteKeysBefore(int pitch, int low)
+{
+    int count = 0;
+    for (int current = low; current < pitch; ++current) {
+        if (!isBlackKey(current))
+            ++count;
+    }
+    return count;
+}
+
+int whiteKeyCount(int low, int high)
+{
+    return high >= low ? whiteKeysBefore(high + 1, low) : 0;
 }
 
 QColor canvasColor(bool light) { return light ? QColor("#f8fafc") : QColor("#171d29"); }
@@ -138,8 +155,7 @@ void PianoRoll::setVerticalMode(bool vertical, int viewportWidth)
         return;
     m_verticalMode = vertical;
     if (vertical) {
-        const int available = std::max(820, viewportWidth - kTimeRulerWidth - 4);
-        m_pitchStep = std::clamp(static_cast<double>(available) / 88.0, 9.5, 16.0);
+        m_verticalViewportWidth = std::max(640, viewportWidth);
         setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     } else {
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
@@ -160,21 +176,50 @@ void PianoRoll::updateExtent()
         if (width() < minimumWidth() || height() < minimumHeight())
             resize(std::max(width(), minimumWidth()), std::max(height(), minimumHeight()));
     } else {
-        int low = 21;
-        int high = 108;
-        for (const Track &item : m_project.song().tracks) {
-            for (const Note &note : item.notes) {
-                low = std::min(low, note.pitch);
-                high = std::max(high, note.pitch);
+        // The vertical editor is a real piano keyboard, but showing all 88 keys
+        // at once made each note lane unnecessarily narrow. Focus the display on
+        // the active track, with at least four octaves and a little room around it.
+        if (m_drag == Drag::None) {
+            int low = 60;  // C4, used for an empty track
+            int high = 71; // B4
+            if (const Track *activeTrack = track(); activeTrack && !activeTrack->notes.empty()) {
+                low = kHighestPitch;
+                high = kLowestPitch;
+                for (const Note &note : activeTrack->notes) {
+                    low = std::min(low, note.pitch);
+                    high = std::max(high, note.pitch);
+                }
             }
+
+            const int noteSpan = high - low + 1;
+            const int requiredSemitones = std::max(48, noteSpan + 12);
+            const int octaveCount = std::clamp((requiredSemitones + 11) / 12, 4, 8);
+            const int pitchCount = std::min(88, octaveCount * 12);
+            const double centeredLow = low - (pitchCount - noteSpan) / 2.0;
+            int pitchMin = static_cast<int>(std::lround(centeredLow / 12.0)) * 12;
+            pitchMin = std::clamp(pitchMin, 21, 108 - pitchCount + 1);
+            // Prefer starting on a C key so the visible piano has a clean octave boundary.
+            pitchMin = std::max(21, (pitchMin / 12) * 12);
+            m_verticalPitchMin = pitchMin;
+            m_verticalPitchMax = std::min(108, pitchMin + pitchCount - 1);
+            if (isBlackKey(m_verticalPitchMax) && m_verticalPitchMax < 108)
+                ++m_verticalPitchMax;
         }
-        m_verticalPitchMin = std::clamp(low, kLowestPitch, kHighestPitch);
-        m_verticalPitchMax = std::clamp(high, m_verticalPitchMin, kHighestPitch);
-        const int pitchCount = m_verticalPitchMax - m_verticalPitchMin + 1;
-        setMinimumSize(kTimeRulerWidth + static_cast<int>(std::ceil(pitchCount * m_pitchStep)),
-                       kTopMargin + static_cast<int>(std::ceil(beats * kBeatWidth)) + kKeyboardHeight);
-        if (width() < minimumWidth() || height() < minimumHeight())
-            resize(std::max(width(), minimumWidth()), std::max(height(), minimumHeight()));
+
+        const int visibleWidth = std::max(560, m_verticalViewportWidth - kTimeRulerWidth - 4);
+        const int visibleWhiteKeys = whiteKeyCount(m_verticalPitchMin, m_verticalPitchMax);
+        // m_pitchStep is half a white-key width: black keys occupy the gaps
+        // between white-key centres, as on a physical piano.
+        m_pitchStep = std::clamp(static_cast<double>(visibleWidth) /
+                                     std::max(1, visibleWhiteKeys * 2),
+                                 8.0, 28.0);
+        const int contentWidth = kTimeRulerWidth +
+            static_cast<int>(std::ceil(visibleWhiteKeys * 2 * m_pitchStep));
+        const int contentHeight = kTopMargin +
+            static_cast<int>(std::ceil(beats * kBeatWidth)) + kKeyboardHeight;
+        setMinimumSize(contentWidth, contentHeight);
+        if (width() != minimumWidth() || height() != minimumHeight())
+            resize(minimumSize());
     }
     emit extentChanged();
 }
@@ -191,11 +236,27 @@ double PianoRoll::snapped(double beat) const
     return std::max(0.0, std::round(beat / m_snap) * m_snap);
 }
 
+double PianoRoll::pitchCenterX(int pitch) const
+{
+    pitch = std::clamp(pitch, m_verticalPitchMin, m_verticalPitchMax);
+    const int whiteIndex = whiteKeysBefore(pitch, m_verticalPitchMin);
+    const double keyUnits = isBlackKey(pitch) ? 2.0 * whiteIndex : 2.0 * whiteIndex + 1.0;
+    return kTimeRulerWidth + keyUnits * m_pitchStep;
+}
+
 int PianoRoll::pitchAt(const QPoint &point) const
 {
     if (m_verticalMode) {
-        const int cell = static_cast<int>(std::floor((point.x() - kTimeRulerWidth) / m_pitchStep));
-        return std::clamp(m_verticalPitchMin + cell, m_verticalPitchMin, m_verticalPitchMax);
+        int closestPitch = m_verticalPitchMin;
+        double closestDistance = std::numeric_limits<double>::max();
+        for (int pitch = m_verticalPitchMin; pitch <= m_verticalPitchMax; ++pitch) {
+            const double distance = std::abs(point.x() - pitchCenterX(pitch));
+            if (distance < closestDistance) {
+                closestDistance = distance;
+                closestPitch = pitch;
+            }
+        }
+        return closestPitch;
     }
     const int row = std::clamp((point.y() - kTopMargin) / kRowHeight, 0, kPitchRows - 1);
     return kHighestPitch - row;
@@ -203,7 +264,33 @@ int PianoRoll::pitchAt(const QPoint &point) const
 
 bool PianoRoll::isTimeRuler(const QPoint &point) const
 {
-    return m_verticalMode ? point.x() < kTimeRulerWidth : point.y() < kTopMargin;
+    if (!m_verticalMode)
+        return point.y() < kTopMargin;
+
+    for (QWidget *ancestor = parentWidget(); ancestor; ancestor = ancestor->parentWidget()) {
+        if (auto *scrollArea = qobject_cast<QScrollArea *>(ancestor)) {
+            const QPoint viewportPoint =
+                scrollArea->viewport()->mapFromGlobal(mapToGlobal(point));
+            const int rulerBottom = scrollArea->viewport()->height() - kKeyboardHeight;
+            return viewportPoint.x() < kTimeRulerWidth && viewportPoint.y() < rulerBottom;
+        }
+    }
+    return point.x() < kTimeRulerWidth;
+}
+
+bool PianoRoll::isVerticalKeyboardOverlayArea(const QPoint &point) const
+{
+    if (!m_verticalMode)
+        return false;
+
+    for (QWidget *ancestor = parentWidget(); ancestor; ancestor = ancestor->parentWidget()) {
+        if (auto *scrollArea = qobject_cast<QScrollArea *>(ancestor)) {
+            const QPoint viewportPoint =
+                scrollArea->viewport()->mapFromGlobal(mapToGlobal(point));
+            return viewportPoint.y() >= scrollArea->viewport()->height() - kKeyboardHeight;
+        }
+    }
+    return point.y() >= height() - kKeyboardHeight;
 }
 
 QRect PianoRoll::noteRect(const Note &note) const
@@ -216,10 +303,11 @@ QRect PianoRoll::noteRect(const Note &note) const
     }
 
     const int pitch = std::clamp(note.pitch, m_verticalPitchMin, m_verticalPitchMax);
-    const int cellX = kTimeRulerWidth + static_cast<int>(std::lround((pitch - m_verticalPitchMin) * m_pitchStep));
     const bool black = isBlackKey(pitch);
-    const int x = cellX + (black ? static_cast<int>(std::lround(m_pitchStep * 0.18)) : 1);
-    const int w = std::max(4, static_cast<int>(std::floor(m_pitchStep * (black ? 0.64 : 0.94))) - 1);
+    const double center = pitchCenterX(pitch);
+    const double noteWidth = m_pitchStep * (black ? 1.16 : 1.84);
+    const int w = std::max(5, static_cast<int>(std::lround(noteWidth)));
+    const int x = static_cast<int>(std::lround(center - w / 2.0));
     const int y = kTopMargin + static_cast<int>(std::lround(note.start * kBeatWidth)) + 1;
     const int h = std::max(8, static_cast<int>(std::lround(note.length * kBeatWidth)) - 2);
     return QRect(x, y, w, h);
@@ -230,9 +318,14 @@ int PianoRoll::noteAt(const QPoint &point) const
     const Track *t = track();
     if (!t)
         return -1;
-    for (int i = static_cast<int>(t->notes.size()) - 1; i >= 0; --i) {
-        if (noteRect(t->notes[static_cast<std::size_t>(i)]).contains(point))
-            return i;
+    for (int pass = 0; pass < (m_verticalMode ? 2 : 1); ++pass) {
+        for (int i = static_cast<int>(t->notes.size()) - 1; i >= 0; --i) {
+            const Note &note = t->notes[static_cast<std::size_t>(i)];
+            if (m_verticalMode && isBlackKey(note.pitch) != (pass == 0))
+                continue;
+            if (noteRect(note).contains(point))
+                return i;
+        }
     }
     return -1;
 }
@@ -245,6 +338,11 @@ int PianoRoll::keyboardOverlayHeight() const
 int PianoRoll::keyboardOverlayWidth() const
 {
     return m_verticalMode ? width() : kKeyWidth;
+}
+
+int PianoRoll::timeRulerOverlayWidth() const
+{
+    return kTimeRulerWidth;
 }
 
 void PianoRoll::paintKeyboardOverlay(QPainter &p) const
@@ -266,7 +364,7 @@ void PianoRoll::paintKeyboardOverlay(QPainter &p) const
             p.fillRect(QRect(0, y, kKeyWidth - 1, kRowHeight), black ? blackKey : naturalKey);
             p.setPen(black ? blackText : naturalText);
             p.drawText(QRect(5, y, kKeyWidth - 10, kRowHeight),
-                       Qt::AlignVCenter | Qt::AlignRight, pitchName(pitch));
+                       Qt::AlignVCenter | Qt::AlignRight, pitchName(pitch, m_alternativeNoteNames));
             p.setPen(line);
             p.drawLine(0, y + kRowHeight - 1, kKeyWidth - 1, y + kRowHeight - 1);
         }
@@ -277,30 +375,43 @@ void PianoRoll::paintKeyboardOverlay(QPainter &p) const
     p.fillRect(QRect(0, 0, width(), kKeyboardHeight), ruler);
     const int baseY = 0;
     const int whiteHeight = kKeyboardHeight - 2;
+    QFont keyFont = p.font();
+    keyFont.setPointSize(std::clamp(static_cast<int>(std::lround(m_pitchStep * 0.32)), 6, 9));
+    p.setFont(keyFont);
     for (int pitch = m_verticalPitchMin; pitch <= m_verticalPitchMax; ++pitch) {
         if (isBlackKey(pitch))
             continue;
-        const int x = kTimeRulerWidth + static_cast<int>(std::lround((pitch - m_verticalPitchMin) * m_pitchStep));
-        const int w = std::max(1, static_cast<int>(std::ceil(m_pitchStep)));
+        const int whiteIndex = whiteKeysBefore(pitch, m_verticalPitchMin);
+        const int x = kTimeRulerWidth +
+            static_cast<int>(std::lround(2.0 * whiteIndex * m_pitchStep));
+        const int w = std::max(1, static_cast<int>(std::ceil(2.0 * m_pitchStep)));
         p.fillRect(QRect(x, baseY, w, whiteHeight), naturalKey);
         p.setPen(line);
         p.drawRect(QRect(x, baseY, w, whiteHeight));
-        if (pitch % 12 == 0) {
-            p.setPen(naturalText);
-            p.drawText(QRect(x + 1, baseY + whiteHeight - 19, w - 2, 16),
-                       Qt::AlignHCenter | Qt::AlignVCenter, pitchName(pitch));
-        }
+        QString label = pitchName(pitch, m_alternativeNoteNames);
+        if (pitch % 12 != 0)
+            label.chop(1); // Keep the keyboard readable; C keys also show the octave.
+        p.setPen(naturalText);
+        p.drawText(QRect(x + 1, baseY + whiteHeight - 19, w - 2, 16),
+                   Qt::AlignHCenter | Qt::AlignVCenter, label);
     }
     const int blackHeight = static_cast<int>(std::lround(kKeyboardHeight * 0.62));
-    const int blackWidth = std::max(3, static_cast<int>(std::lround(m_pitchStep * 0.64)));
+    const int blackWidth = std::max(4, static_cast<int>(std::lround(m_pitchStep * 1.16)));
     for (int pitch = m_verticalPitchMin; pitch <= m_verticalPitchMax; ++pitch) {
         if (!isBlackKey(pitch))
             continue;
-        const int cellX = kTimeRulerWidth + static_cast<int>(std::lround((pitch - m_verticalPitchMin) * m_pitchStep));
-        const int x = cellX + static_cast<int>(std::lround((m_pitchStep - blackWidth) / 2.0));
+        const int whiteIndex = whiteKeysBefore(pitch, m_verticalPitchMin);
+        const int centerX = kTimeRulerWidth +
+            static_cast<int>(std::lround(2.0 * whiteIndex * m_pitchStep));
+        const int x = centerX - blackWidth / 2;
         p.fillRect(QRect(x, baseY, blackWidth, blackHeight), blackKey);
         p.setPen(line);
         p.drawRect(QRect(x, baseY, blackWidth, blackHeight));
+        QString label = pitchName(pitch, m_alternativeNoteNames);
+        label.chop(1); // The key itself shows the pitch class; octave is shown on C keys.
+        p.setPen(blackText);
+        p.drawText(QRect(x, baseY + blackHeight - 16, blackWidth, 14),
+                   Qt::AlignHCenter | Qt::AlignVCenter, label);
     }
 }
 
@@ -379,7 +490,7 @@ void PianoRoll::paintHorizontal(QPainter &p)
             p.drawRoundedRect(r, 4, 4);
             if (r.width() > 42) {
                 p.setPen(note.muted ? mutedText : QColor("#152033"));
-                const QString label = pitchName(note.pitch) + (note.muted ? QStringLiteral(" · muda") : QString());
+                const QString label = pitchName(note.pitch, m_alternativeNoteNames) + (note.muted ? QStringLiteral(" · muda") : QString());
                 p.drawText(r.adjusted(5, 0, -3, 0), Qt::AlignVCenter | Qt::AlignLeft, label);
             }
         }
@@ -412,12 +523,29 @@ void PianoRoll::paintVertical(QPainter &p)
     const int gridBottom = std::max(kTopMargin, height() - kKeyboardHeight);
 
     for (int pitch = m_verticalPitchMin; pitch <= m_verticalPitchMax; ++pitch) {
-        const int x = kTimeRulerWidth + static_cast<int>(std::lround((pitch - m_verticalPitchMin) * m_pitchStep));
-        const int cellWidth = std::max(1, static_cast<int>(std::ceil(m_pitchStep)));
-        p.fillRect(QRect(x, kTopMargin, cellWidth, gridBottom - kTopMargin),
-                   isBlackKey(pitch) ? accidentalColumn : naturalColumn);
+        if (isBlackKey(pitch))
+            continue;
+        const int whiteIndex = whiteKeysBefore(pitch, m_verticalPitchMin);
+        const int x = kTimeRulerWidth +
+            static_cast<int>(std::lround(2.0 * whiteIndex * m_pitchStep));
+        const int cellWidth = std::max(1, static_cast<int>(std::ceil(2.0 * m_pitchStep)));
+        p.fillRect(QRect(x, kTopMargin, cellWidth, gridBottom - kTopMargin), naturalColumn);
         p.setPen(gridLine);
         p.drawLine(x, kTopMargin, x, gridBottom);
+    }
+    // Black-key lanes sit between white-key centres, matching the piano below.
+    const int blackLaneWidth = std::max(4, static_cast<int>(std::lround(m_pitchStep * 1.16)));
+    for (int pitch = m_verticalPitchMin; pitch <= m_verticalPitchMax; ++pitch) {
+        if (!isBlackKey(pitch))
+            continue;
+        const int whiteIndex = whiteKeysBefore(pitch, m_verticalPitchMin);
+        const int centerX = kTimeRulerWidth +
+            static_cast<int>(std::lround(2.0 * whiteIndex * m_pitchStep));
+        const int x = centerX - blackLaneWidth / 2;
+        p.fillRect(QRect(x, kTopMargin, blackLaneWidth, gridBottom - kTopMargin), accidentalColumn);
+        p.setPen(gridLine);
+        p.drawLine(x, kTopMargin, x, gridBottom);
+        p.drawLine(x + blackLaneWidth, kTopMargin, x + blackLaneWidth, gridBottom);
     }
 
     const int beatCount = std::max(0, static_cast<int>((gridBottom - kTopMargin) / kBeatWidth) + 2);
@@ -446,22 +574,26 @@ void PianoRoll::paintVertical(QPainter &p)
         p.save();
         p.setClipRect(QRect(kTimeRulerWidth, kTopMargin, gridRight - kTimeRulerWidth,
                             gridBottom - kTopMargin));
-        for (int i = 0; i < static_cast<int>(t->notes.size()); ++i) {
-            const Note &note = t->notes[static_cast<std::size_t>(i)];
-            const QRect r = noteRect(note);
-            const bool selected = m_selectedNotes.count(i) != 0;
-            const QColor fill = note.muted ? QColor("#4b5563") : t->color;
-            QColor edge = selected ? selectedEdge : (note.muted ? QColor("#9ca3af") : fill.darker(130));
-            QPen pen(edge, selected ? 2 : 1);
-            if (note.muted)
-                pen.setStyle(Qt::DashLine);
-            p.setPen(pen);
-            p.setBrush(fill);
-            p.drawRoundedRect(r, 3, 3);
-            if (r.height() > 38) {
-                p.setPen(note.muted ? mutedText : QColor("#152033"));
-                p.drawText(r.adjusted(1, 4, -1, -3), Qt::AlignHCenter | Qt::AlignTop,
-                           pitchName(note.pitch));
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int i = 0; i < static_cast<int>(t->notes.size()); ++i) {
+                const Note &note = t->notes[static_cast<std::size_t>(i)];
+                if (isBlackKey(note.pitch) != (pass == 1))
+                    continue;
+                const QRect r = noteRect(note);
+                const bool selected = m_selectedNotes.count(i) != 0;
+                const QColor fill = note.muted ? QColor("#4b5563") : t->color;
+                QColor edge = selected ? selectedEdge : (note.muted ? QColor("#9ca3af") : fill.darker(130));
+                QPen pen(edge, selected ? 2 : 1);
+                if (note.muted)
+                    pen.setStyle(Qt::DashLine);
+                p.setPen(pen);
+                p.setBrush(fill);
+                p.drawRoundedRect(r, 3, 3);
+                if (r.height() > 38 && r.width() > 22) {
+                    p.setPen(note.muted ? mutedText : QColor("#152033"));
+                    p.drawText(r.adjusted(1, 4, -1, -3), Qt::AlignHCenter | Qt::AlignTop,
+                               pitchName(note.pitch, m_alternativeNoteNames));
+                }
             }
         }
         p.restore();
@@ -473,6 +605,57 @@ void PianoRoll::paintVertical(QPainter &p)
     p.setPen(Qt::NoPen);
     p.setBrush(playheadColor(m_lightMode));
     p.drawEllipse(QPoint(kTimeRulerWidth / 2, py), 5, 5);
+}
+
+void PianoRoll::paintVerticalTimeRuler(QPainter &p, int verticalScroll,
+                                      int viewportHeight) const
+{
+    if (!m_verticalMode)
+        return;
+
+    const QRect rulerRect(0, 0, kTimeRulerWidth, viewportHeight);
+    p.fillRect(rulerRect, rulerColor(m_lightMode));
+
+    const double firstVisibleBeat = (verticalScroll - kTopMargin) / kBeatWidth;
+    const double lastVisibleBeat =
+        (verticalScroll + viewportHeight - kTopMargin) / kBeatWidth;
+    const int firstBeat = std::max(0, static_cast<int>(std::floor(firstVisibleBeat)));
+    const int lastBeat = std::max(firstBeat, static_cast<int>(std::ceil(lastVisibleBeat)));
+    const QColor beatLine = beatColor(m_lightMode);
+    const QColor barLine = barColor(m_lightMode);
+    const QColor rulerText = rulerTextColor(m_lightMode);
+
+    for (int beat = firstBeat; beat <= lastBeat; ++beat) {
+        const int y = kTopMargin + static_cast<int>(std::lround(beat * kBeatWidth)) - verticalScroll;
+        if (y < 0 || y > viewportHeight)
+            continue;
+        const bool bar = beat % 4 == 0;
+        p.setPen(QPen(bar ? barLine : beatLine, bar ? 1.7 : 1.0));
+        p.drawLine(0, y, kTimeRulerWidth, y);
+        if (bar) {
+            const int barIndex = beat / 4;
+            QString label = QStringLiteral("Compás %1").arg(barIndex + 1);
+            const auto &names = m_project.song().barNames;
+            const auto it = names.find(barIndex);
+            if (it != names.end() && !it->second.isEmpty())
+                label += QStringLiteral("\n%1").arg(it->second);
+            label += QStringLiteral("\n%1 s")
+                         .arg(beatsToSeconds(beat, m_bpm), 0, 'f', 2);
+            p.setPen(rulerText);
+            p.drawText(QRect(4, y + 3, kTimeRulerWidth - 8, 42),
+                       Qt::AlignLeft | Qt::AlignTop, label);
+        }
+    }
+
+    const int playheadY = kTopMargin + static_cast<int>(std::lround(m_playhead * kBeatWidth))
+        - verticalScroll;
+    if (playheadY >= 0 && playheadY <= viewportHeight) {
+        p.setPen(QPen(playheadColor(m_lightMode), 2));
+        p.drawLine(0, playheadY, kTimeRulerWidth, playheadY);
+        p.setPen(Qt::NoPen);
+        p.setBrush(playheadColor(m_lightMode));
+        p.drawEllipse(QPoint(kTimeRulerWidth / 2, playheadY), 5, 5);
+    }
 }
 
 void PianoRoll::paintEvent(QPaintEvent *)
@@ -538,7 +721,7 @@ void PianoRoll::mousePressEvent(QMouseEvent *event)
         return;
     }
     if ((!m_verticalMode && m_pressPos.x() < kKeyWidth) ||
-        (m_verticalMode && (m_pressPos.x() < kTimeRulerWidth || m_pressPos.y() >= height() - kKeyboardHeight)) || !track())
+        isVerticalKeyboardOverlayArea(m_pressPos) || !track())
         return;
 
     const int hit = noteAt(m_pressPos);
@@ -569,6 +752,7 @@ void PianoRoll::mousePressEvent(QMouseEvent *event)
                 m_dragOrigins.emplace_back(index, track()->notes[static_cast<std::size_t>(index)]);
         }
         m_origin = track()->notes[static_cast<std::size_t>(hit)];
+        m_dragGrabOffsetX = m_verticalMode ? m_pressPos.x() - pitchCenterX(m_origin.pitch) : 0.0;
         const QRect r = noteRect(m_origin);
         const bool onResizeEdge = m_verticalMode ? (r.bottom() - 8 <= m_pressPos.y())
                                                   : (r.right() - 8 <= m_pressPos.x());
@@ -612,7 +796,8 @@ void PianoRoll::mouseMoveEvent(QMouseEvent *event)
         ? (pos.y() - m_pressPos.y()) / kBeatWidth
         : (pos.x() - m_pressPos.x()) / kBeatWidth;
     const double pitchDelta = m_verticalMode
-        ? (pos.x() - m_pressPos.x()) / m_pitchStep
+        ? pitchAt(QPoint(static_cast<int>(std::lround(pos.x() - m_dragGrabOffsetX)), pos.y())) -
+              m_origin.pitch
         : -(pos.y() - m_pressPos.y()) / static_cast<double>(kRowHeight);
     const double snap = m_snap;
     const auto origins = m_dragOrigins;
@@ -714,6 +899,8 @@ void PianoRoll::keyPressEvent(QKeyEvent *event)
 
 void PianoRoll::contextMenuEvent(QContextMenuEvent *event)
 {
+    if (isVerticalKeyboardOverlayArea(event->pos()))
+        return;
     if (isTimeRuler(event->pos())) {
         const int bar = static_cast<int>(std::floor(beatAt(event->pos()) / 4.0));
         QMenu menu(this);
@@ -754,7 +941,7 @@ void PianoRoll::deleteSelectedNote()
     if (count == 1) {
         const Note &note = t->notes[static_cast<std::size_t>(m_selected)];
         description = QStringLiteral("¿Borrar la nota %1 que empieza en %2 s?")
-                          .arg(pitchName(note.pitch)).arg(beatsToSeconds(note.start, m_bpm), 0, 'f', 2);
+                          .arg(pitchName(note.pitch, m_alternativeNoteNames)).arg(beatsToSeconds(note.start, m_bpm), 0, 'f', 2);
     } else {
         description = QStringLiteral("¿Borrar las %1 notas seleccionadas?").arg(count);
     }

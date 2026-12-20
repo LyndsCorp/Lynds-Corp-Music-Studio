@@ -37,6 +37,7 @@ struct VideoExportOptions {
     int framesPerSecond = 30;
     int sampleRate = 44100;
     double tailSeconds = 1.0;
+    bool chromaticSolfeggio = false;
 };
 
 using ExportProgress = std::function<bool(int current, int total)>;
@@ -54,6 +55,6 @@ bool exportPianoVideo(const Song &song, const QString &soundFontPath, const QStr
                       const ExportProgress &progress, QString &error);
 bool exportMidi(const Song &song, const QString &path, QString &error);
 bool exportNotesCsv(const Song &song, const std::vector<PresetInfo> &presets,
-                    const QString &path, QString &error);
+                    const QString &path, bool chromaticSolfeggio, QString &error);
 
 }  // namespace lcms
