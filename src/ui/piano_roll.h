@@ -11,10 +11,11 @@
 #include <utility>
 #include <vector>
 
+class QPainter;
+
 namespace lcms {
 
-// Note editor. The top band is the time ruler: click or drag to move the playhead,
-// double-click to play from that point.
+// Note editor with a horizontal piano-roll view and a vertical, keyboard-style view.
 class PianoRoll : public QWidget {
     Q_OBJECT
 public:
@@ -29,6 +30,11 @@ public:
     void setSnap(double beats) { m_snap = std::max(0.0625, beats); update(); }
     void setPlayhead(double beat) { m_playhead = beat; update(); }
     void setBpm(double bpm) { m_bpm = bpm; update(); }
+    void setVerticalMode(bool vertical, int viewportWidth = 1100);
+    bool verticalMode() const { return m_verticalMode; }
+    void paintKeyboardOverlay(QPainter &painter) const;
+    int keyboardOverlayHeight() const;
+    int keyboardOverlayWidth() const;
     void refresh();
 
     void deleteSelectedNote();        // asks for confirmation
@@ -44,6 +50,7 @@ signals:
     void barRemoveRequested(double barStart);
     void addBarRequested(double barStart);
     void renameBarRequested(int bar);
+    void extentChanged();
 
 protected:
     void paintEvent(QPaintEvent *) override;
@@ -61,10 +68,13 @@ private:
     const Track *track() const;
     int noteAt(const QPoint &point) const;
     QRect noteRect(const Note &note) const;
-    double beatAt(int x) const;
+    double beatAt(const QPoint &point) const;
     double snapped(double beat) const;
-    int pitchAt(int y) const;
+    int pitchAt(const QPoint &point) const;
+    bool isTimeRuler(const QPoint &point) const;
     void updateExtent();
+    void paintHorizontal(QPainter &painter);
+    void paintVertical(QPainter &painter);
     void setSelection(std::set<int> indices, int primary = -1);
     void toggleNoteSelection(int index);
 
@@ -76,6 +86,10 @@ private:
     double m_playhead = 0.0;
     double m_bpm = 110.0;
     bool m_lightMode = false;
+    bool m_verticalMode = false;
+    int m_verticalPitchMin = 21;
+    int m_verticalPitchMax = 108;
+    double m_pitchStep = 12.0;
     Drag m_drag = Drag::None;
     QPoint m_pressPos;
     Note m_origin;

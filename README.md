@@ -39,6 +39,8 @@ FluidR3_GM.sf2
 - Al cambiar de pista con Solo activo, el Solo se desplaza a la pista enfocada.
 - Instrumento, nombre, color y notas independientes por pista.
 - Piano roll con el rango MIDI completo (0–127) y desplazamiento vertical.
+- Los nombres de las notas permanecen fijos a la izquierda aunque avances horizontalmente por la canción.
+- Vista vertical opcional: el tiempo avanza hacia abajo y el teclado de piano permanece visible en la parte inferior.
 - Selección múltiple de notas con `Ctrl` + click; otro `Ctrl` + click quita una nota de la selección.
 - Arrastrar una nota seleccionada mueve el grupo completo; también se puede cambiar la duración del grupo desde un borde.
 - Duplicar, borrar, silenciar, cuantizar y cambiar la velocidad de todas las notas seleccionadas.
@@ -56,7 +58,9 @@ FluidR3_GM.sf2
 
 ### 📤 Exportación y proyectos
 
-- Exportar audio WAV estéreo de 16 bits.
+- Exportar audio WAV, AIFF, AU, FLAC y PCM crudo.
+- Exportar MP3 con bitrate seleccionable y etiquetas ID3 (título, artista, álbum, año, género y comentario), además de portada incrustada.
+- Exportar vídeo MP4 estilo piano visualizer: las notas caen sobre un teclado de 88 teclas y el audio queda sincronizado (1280×720, 30 FPS).
 - Exportar MIDI estándar tipo 1.
 - Guardar y abrir proyectos `.lcms`.
 - Especificación completa del formato para que una IA genere proyectos funcionales: `docs/FORMATO-LCMS.md`.
@@ -71,7 +75,7 @@ FluidR3_GM.sf2
 
 ```bash
 sudo apt update
-sudo apt install build-essential cmake pkg-config qt6-base-dev qt6-multimedia-dev libfluidsynth-dev
+sudo apt install build-essential cmake pkg-config qt6-base-dev qt6-multimedia-dev libfluidsynth-dev ffmpeg
 ```
 
 ## Compilar
@@ -95,10 +99,12 @@ Ejecutar:
 2. Pulsa **📂 Abrir SF2** y selecciona tu SoundFont.
 3. En **🔎 Explorar instrumentos**, busca un preset y pruébalo con el teclado virtual.
 4. Pulsa **✅ Usar en pista** para asignarlo a la pista seleccionada.
-5. Dibuja notas en el piano roll. La posición horizontal controla el momento, la altura representa la nota y la longitud representa su duración.
+5. Dibuja notas en el piano roll. En la vista horizontal el tiempo avanza hacia la derecha; en la vertical, hacia abajo. La posición representa la nota y el tamaño representa su duración.
 6. Añade pistas para melodía, bajo, acordes y percusión afinada.
-7. Ajusta cada pista en el mezclador y configura los efectos globales.
-8. Guarda el proyecto como `.lcms` y exporta WAV o MIDI cuando esté listo.
+7. Cambia entre las vistas horizontal y vertical desde el selector situado encima del piano roll.
+8. Ajusta cada pista en el mezclador y configura los efectos globales.
+9. Usa **Exportar → Audio…** para elegir MP3 y completar sus metadatos/portada, o **Exportar → Vídeo piano…** para generar un MP4 con las notas cayendo sobre el teclado.
+10. Guarda el proyecto como `.lcms` y exporta WAV o MIDI cuando esté listo.
 
 ## Atajos
 

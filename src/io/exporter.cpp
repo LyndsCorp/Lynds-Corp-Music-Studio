@@ -2,8 +2,19 @@
 
 #include "audio/fluid_synth_config.h"
 
+#include <QCoreApplication>
+#include <QDir>
 #include <QFile>
+#include <QFileInfo>
+#include <QFont>
+#include <QImage>
+#include <QLinearGradient>
+#include <QPainter>
+#include <QProcess>
 #include <QSaveFile>
+#include <QStandardPaths>
+#include <QStringList>
+#include <QTemporaryDir>
 
 #include <fluidsynth.h>
 
@@ -11,6 +22,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <vector>
 
 namespace lcms {
@@ -455,7 +467,256 @@ bool writeFile(const QString &path, const QByteArray &data, QString &error)
     return true;
 }
 
+bool copyFileAtomically(const QString &sourcePath, const QString &destinationPath, QString &error)
+{
+    QFile source(sourcePath);
+    if (!source.open(QIODevice::ReadOnly)) {
+        error = source.errorString();
+        return false;
+    }
+
+    QSaveFile destination(destinationPath);
+    if (!destination.open(QIODevice::WriteOnly)) {
+        error = destination.errorString();
+        return false;
+    }
+
+    QByteArray buffer;
+    buffer.resize(1024 * 1024);
+    while (true) {
+        const qint64 bytesRead = source.read(buffer.data(), buffer.size());
+        if (bytesRead < 0) {
+            error = source.errorString();
+            return false;
+        }
+        if (bytesRead == 0)
+            break;
+        if (destination.write(buffer.constData(), bytesRead) != bytesRead) {
+            error = destination.errorString();
+            return false;
+        }
+    }
+    if (!destination.commit()) {
+        error = destination.errorString();
+        return false;
+    }
+    return true;
+}
+
+QString ffmpegPath()
+{
+    return QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
+}
+
+bool runFfmpeg(const QStringList &arguments, QString &error)
+{
+    const QString executable = ffmpegPath();
+    if (executable.isEmpty()) {
+        error = QStringLiteral("No se encontró FFmpeg. Instálalo con «sudo apt install ffmpeg» y vuelve a exportar.");
+        return false;
+    }
+
+    QProcess process;
+    process.setProgram(executable);
+    process.setArguments(arguments);
+    process.setProcessChannelMode(QProcess::SeparateChannels);
+    process.start();
+    if (!process.waitForStarted(10000)) {
+        error = QStringLiteral("No se pudo iniciar FFmpeg: %1").arg(process.errorString());
+        return false;
+    }
+    if (!process.waitForFinished(-1)) {
+        process.kill();
+        process.waitForFinished();
+        error = QStringLiteral("FFmpeg no pudo completar la exportación: %1").arg(process.errorString());
+        return false;
+    }
+    if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
+        QString detail = QString::fromLocal8Bit(process.readAllStandardError()).trimmed();
+        if (detail.isEmpty())
+            detail = process.errorString();
+        error = QStringLiteral("FFmpeg no pudo completar la exportación.\n\n%1").arg(detail);
+        return false;
+    }
+    return true;
+}
+
+QByteArray wavForSong(const Song &song, const QString &soundFontPath, int sampleRate,
+                      double tailSeconds, QString &error)
+{
+    ExportOptions options;
+    options.format = AudioFormat::Wav;
+    options.depth = SampleDepth::Pcm16;
+    options.sampleRate = sampleRate;
+    options.channels = 2;
+    options.tailSeconds = tailSeconds;
+    std::vector<float> samples;
+    if (!renderSong(song, soundFontPath, options, samples, error))
+        return {};
+    return buildWav(samples, options.channels, options.sampleRate, options.depth);
+}
+
+bool blackKey(int pitch)
+{
+    const int pc = ((pitch % 12) + 12) % 12;
+    return pc == 1 || pc == 3 || pc == 6 || pc == 8 || pc == 10;
+}
+
+int whiteKeysBefore(int pitch, int low)
+{
+    int count = 0;
+    for (int p = low; p < pitch; ++p) {
+        if (!blackKey(p))
+            ++count;
+    }
+    return count;
+}
+
+QImage renderPianoVideoFrame(const Song &song, double beat, const QString &title,
+                             int width, int height)
+{
+    int lowPitch = 21;   // A0
+    int highPitch = 108; // C8
+    for (const Track &track : song.tracks) {
+        for (const Note &note : track.notes) {
+            lowPitch = std::min(lowPitch, note.pitch);
+            highPitch = std::max(highPitch, note.pitch);
+        }
+    }
+    constexpr double pixelsPerBeat = 58.0;
+    const int keyboardHeight = std::max(90, height / 7);
+    const int keyboardY = height - keyboardHeight;
+    const int left = std::max(70, width / 13);
+    const int right = width - 18;
+    const double keyboardWidth = static_cast<double>(right - left);
+    int whiteCount = 0;
+    for (int pitch = lowPitch; pitch <= highPitch; ++pitch) {
+        if (!blackKey(pitch))
+            ++whiteCount;
+    }
+    const double whiteWidth = keyboardWidth / static_cast<double>(whiteCount);
+
+    auto pitchGeometry = [&](int pitch) {
+        pitch = std::clamp(pitch, lowPitch, highPitch);
+        const bool black = blackKey(pitch);
+        const double x = black
+            ? left + (static_cast<double>(whiteKeysBefore(pitch, lowPitch)) - 0.32) * whiteWidth
+            : left + static_cast<double>(whiteKeysBefore(pitch, lowPitch)) * whiteWidth;
+        const double w = black ? whiteWidth * 0.64 : whiteWidth * 0.96;
+        return std::pair<double, double>{x, w};
+    };
+
+    QImage frame(width, height, QImage::Format_RGB888);
+    frame.fill(QColor("#101725"));
+    QPainter painter(&frame);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+
+    QLinearGradient background(0, 0, 0, height);
+    background.setColorAt(0.0, QColor("#182337"));
+    background.setColorAt(1.0, QColor("#090e17"));
+    painter.fillRect(frame.rect(), background);
+
+    QFont titleFont(QStringLiteral("Noto Sans"), std::max(13, height / 42));
+    titleFont.setWeight(QFont::DemiBold);
+    painter.setFont(titleFont);
+    painter.setPen(QColor("#e8eef8"));
+    painter.drawText(QRect(24, 14, width - 48, 34), Qt::AlignLeft | Qt::AlignVCenter,
+                     title.isEmpty() ? QStringLiteral("Lynds Corp Music Studio") : title);
+
+    const double currentBeat = std::max(0.0, beat);
+    const double visibleBeats = static_cast<double>(keyboardY - 48) / pixelsPerBeat;
+    for (int bar = 0; bar <= static_cast<int>(visibleBeats / 4.0) + 1; ++bar) {
+        const double barBeat = std::floor(currentBeat / 4.0) * 4.0 + bar * 4.0;
+        const double y = keyboardY - (barBeat - currentBeat) * pixelsPerBeat;
+        if (y < 42 || y > keyboardY)
+            continue;
+        painter.setPen(QPen(QColor(160, 181, 211, 38), 1));
+        painter.drawLine(left, static_cast<int>(y), right, static_cast<int>(y));
+        painter.setPen(QColor("#94a8c4"));
+        QFont small(QStringLiteral("Noto Sans"), std::max(8, height / 100));
+        painter.setFont(small);
+        painter.drawText(QRect(10, static_cast<int>(y) - 12, left - 18, 22),
+                         Qt::AlignRight | Qt::AlignVCenter, QString::number(static_cast<int>(barBeat / 4.0) + 1));
+    }
+
+    std::vector<QColor> activeColors(static_cast<std::size_t>(highPitch - lowPitch + 1));
+    painter.save();
+    painter.setClipRect(QRect(left, 42, right - left, keyboardY - 42));
+    for (std::size_t trackIndex = 0; trackIndex < song.tracks.size(); ++trackIndex) {
+        const Track &track = song.tracks[trackIndex];
+        if (!trackAudible(song, trackIndex))
+            continue;
+        for (const Note &note : track.notes) {
+            if (!noteAudible(song, trackIndex, note))
+                continue;
+            if (note.pitch < lowPitch || note.pitch > highPitch)
+                continue;
+            if (note.start <= currentBeat && note.start + note.length > currentBeat) {
+                activeColors[note.pitch - lowPitch] = track.color;
+            }
+            const double untilStart = note.start - currentBeat;
+            const double bottom = keyboardY - untilStart * pixelsPerBeat;
+            const double top = bottom - note.length * pixelsPerBeat;
+            if (bottom < 42 || top > keyboardY || bottom - top < 1.0)
+                continue;
+            const auto [x, w] = pitchGeometry(note.pitch);
+            QColor fill = track.color;
+            fill.setAlpha(232);
+            painter.setBrush(fill);
+            painter.setPen(QPen(fill.lighter(155), 1.2));
+            painter.drawRoundedRect(QRectF(x + 1.0, top, std::max(3.0, w - 2.0), bottom - top - 1.0),
+                                    std::max(2.0, w * 0.12), std::max(2.0, w * 0.12));
+            if (bottom - top > 42.0 && w > 17.0) {
+                painter.setPen(QColor("#111827"));
+                QFont noteFont(QStringLiteral("Noto Sans"), std::max(7, height / 100));
+                painter.setFont(noteFont);
+                painter.drawText(QRectF(x + 1.0, top + 2.0, w - 2.0, 18.0),
+                                 Qt::AlignHCenter | Qt::AlignVCenter, pitchName(note.pitch));
+            }
+        }
+    }
+    painter.restore();
+
+    // Draw the white keys first, then the raised black keys over them.
+    for (int pitch = lowPitch; pitch <= highPitch; ++pitch) {
+        if (blackKey(pitch))
+            continue;
+        const auto [x, w] = pitchGeometry(pitch);
+        const QColor active = activeColors[pitch - lowPitch];
+        painter.setBrush(active.isValid() ? active.lighter(150) : QColor("#edf2f7"));
+        painter.setPen(QPen(QColor("#68778c"), 1));
+        painter.drawRoundedRect(QRectF(x, keyboardY, w, keyboardHeight - 2), 1.5, 1.5);
+        if (pitch % 12 == 0) {
+            painter.setPen(QColor("#38465b"));
+            QFont keyFont(QStringLiteral("Noto Sans"), std::max(7, height / 105));
+            painter.setFont(keyFont);
+            painter.drawText(QRectF(x + 1, keyboardY + keyboardHeight - 23, w - 2, 18),
+                             Qt::AlignHCenter | Qt::AlignVCenter, pitchName(pitch));
+        }
+    }
+    const int blackHeight = static_cast<int>(keyboardHeight * 0.64);
+    for (int pitch = lowPitch; pitch <= highPitch; ++pitch) {
+        if (!blackKey(pitch))
+            continue;
+        const auto [x, w] = pitchGeometry(pitch);
+        const QColor active = activeColors[pitch - lowPitch];
+        painter.setBrush(active.isValid() ? active.darker(110) : QColor("#141c29"));
+        painter.setPen(QPen(QColor("#080d15"), 1));
+        painter.drawRoundedRect(QRectF(x, keyboardY, w, blackHeight), 1.5, 1.5);
+    }
+
+    painter.setPen(QPen(QColor("#d0a45f"), 2));
+    painter.drawLine(left, keyboardY, right, keyboardY);
+    painter.end();
+    return frame;
+}
+
 }  // namespace
+
+bool ffmpegAvailable()
+{
+    return !ffmpegPath().isEmpty();
+}
 
 bool depthSupported(AudioFormat format, SampleDepth depth)
 {
@@ -467,6 +728,8 @@ bool depthSupported(AudioFormat format, SampleDepth depth)
     case AudioFormat::Raw:
         return depth != SampleDepth::Float32;
     case AudioFormat::Flac:
+        return depth == SampleDepth::Pcm16;
+    case AudioFormat::Mp3:
         return depth == SampleDepth::Pcm16;
     }
     return false;
@@ -480,6 +743,7 @@ QString formatName(AudioFormat format)
     case AudioFormat::Au: return QStringLiteral("AU (Sun)");
     case AudioFormat::Flac: return QStringLiteral("FLAC (sin pérdida)");
     case AudioFormat::Raw: return QStringLiteral("PCM crudo");
+    case AudioFormat::Mp3: return QStringLiteral("MP3");
     }
     return {};
 }
@@ -492,12 +756,13 @@ QString formatSuffix(AudioFormat format)
     case AudioFormat::Au: return QStringLiteral("au");
     case AudioFormat::Flac: return QStringLiteral("flac");
     case AudioFormat::Raw: return QStringLiteral("pcm");
+    case AudioFormat::Mp3: return QStringLiteral("mp3");
     }
     return {};
 }
 
 bool exportAudio(const Song &song, const QString &soundFontPath, const QString &path,
-                 const ExportOptions &options, QString &error)
+                 const ExportOptions &options, const ExportMetadata &metadata, QString &error)
 {
     if (!depthSupported(options.format, options.depth)) {
         error = QStringLiteral("Esa profundidad no está disponible para este formato.");
@@ -505,7 +770,10 @@ bool exportAudio(const Song &song, const QString &soundFontPath, const QString &
     }
     if (options.sampleRate < 8000 || options.sampleRate > 192000 ||
         (options.channels != 1 && options.channels != 2) || options.tailSeconds < 0.0 ||
-        !std::isfinite(options.tailSeconds) || song.bpm < 30.0 || song.bpm > 300.0) {
+        !std::isfinite(options.tailSeconds) || song.bpm < 30.0 || song.bpm > 300.0 ||
+        (options.format == AudioFormat::Mp3 &&
+         (options.mp3Bitrate != 128 && options.mp3Bitrate != 192 &&
+          options.mp3Bitrate != 256 && options.mp3Bitrate != 320))) {
         error = QStringLiteral("Los parámetros de exportación o el tempo del proyecto no son válidos.");
         return false;
     }
@@ -513,9 +781,88 @@ bool exportAudio(const Song &song, const QString &soundFontPath, const QString &
         error = QStringLiteral("No se encuentra el SoundFont asociado al proyecto.");
         return false;
     }
+    if (options.format == AudioFormat::Mp3 && !ffmpegAvailable()) {
+        error = QStringLiteral("Para exportar MP3 con metadatos y portada necesitas FFmpeg.\n\n"
+                               "Instálalo con «sudo apt install ffmpeg».");
+        return false;
+    }
+    if (!metadata.coverPath.isEmpty()) {
+        if (!QFileInfo::exists(metadata.coverPath)) {
+            error = QStringLiteral("No se encuentra la imagen de portada seleccionada.");
+            return false;
+        }
+        if (QImage(metadata.coverPath).isNull()) {
+            error = QStringLiteral("La imagen seleccionada no se puede abrir como portada.");
+            return false;
+        }
+    }
+
     std::vector<float> samples;
     if (!renderSong(song, soundFontPath, options, samples, error))
         return false;
+
+    if (options.format == AudioFormat::Mp3) {
+        QTemporaryDir temporary;
+        if (!temporary.isValid()) {
+            error = QStringLiteral("No se pudo crear el directorio temporal para el MP3.");
+            return false;
+        }
+        const QString wavPath = temporary.filePath(QStringLiteral("audio-temporal.wav"));
+        const QByteArray wav = buildWav(samples, options.channels, options.sampleRate, SampleDepth::Pcm16);
+        if (!writeFile(wavPath, wav, error))
+            return false;
+
+        QString coverJpegPath;
+        if (!metadata.coverPath.isEmpty()) {
+            QImage cover(metadata.coverPath);
+            cover = cover.scaled(QSize(1600, 1600), Qt::KeepAspectRatio, Qt::SmoothTransformation);
+            QImage rgbCover(cover.size(), QImage::Format_RGB32);
+            rgbCover.fill(Qt::white);
+            {
+                QPainter painter(&rgbCover);
+                painter.drawImage(0, 0, cover);
+            }
+            coverJpegPath = temporary.filePath(QStringLiteral("portada.jpg"));
+            if (!rgbCover.save(coverJpegPath, "JPEG", 92)) {
+                error = QStringLiteral("No se pudo preparar la imagen para incrustarla en el MP3.");
+                return false;
+            }
+        }
+
+        QStringList args = {QStringLiteral("-y"), QStringLiteral("-v"), QStringLiteral("error"),
+                            QStringLiteral("-i"), wavPath};
+        if (!coverJpegPath.isEmpty()) {
+            args << QStringLiteral("-i") << coverJpegPath
+                 << QStringLiteral("-map") << QStringLiteral("0:a:0")
+                 << QStringLiteral("-map") << QStringLiteral("1:v:0")
+                 << QStringLiteral("-c:v") << QStringLiteral("copy")
+                 << QStringLiteral("-metadata:s:v:0") << QStringLiteral("title=Album cover")
+                 << QStringLiteral("-metadata:s:v:0") << QStringLiteral("comment=Cover (front)")
+                 << QStringLiteral("-disposition:v:0") << QStringLiteral("attached_pic");
+        } else {
+            args << QStringLiteral("-map") << QStringLiteral("0:a:0");
+        }
+        args << QStringLiteral("-c:a") << QStringLiteral("libmp3lame")
+             << QStringLiteral("-b:a") << QStringLiteral("%1k").arg(options.mp3Bitrate)
+             << QStringLiteral("-ar") << QString::number(options.sampleRate)
+             << QStringLiteral("-id3v2_version") << QStringLiteral("3")
+             << QStringLiteral("-write_id3v1") << QStringLiteral("1");
+        const auto addTag = [&args](const QString &key, const QString &value) {
+            if (!value.trimmed().isEmpty())
+                args << QStringLiteral("-metadata") << key + QLatin1Char('=') + value.trimmed();
+        };
+        addTag(QStringLiteral("title"), metadata.title);
+        addTag(QStringLiteral("artist"), metadata.artist);
+        addTag(QStringLiteral("album"), metadata.album);
+        addTag(QStringLiteral("date"), metadata.year);
+        addTag(QStringLiteral("genre"), metadata.genre);
+        addTag(QStringLiteral("comment"), metadata.comment);
+        const QString temporaryMp3 = temporary.filePath(QStringLiteral("export-temporal.mp3"));
+        args << temporaryMp3;
+        if (!runFfmpeg(args, error))
+            return false;
+        return copyFileAtomically(temporaryMp3, path, error);
+    }
 
     QByteArray data;
     switch (options.format) {
@@ -534,8 +881,135 @@ bool exportAudio(const Song &song, const QString &soundFontPath, const QString &
     case AudioFormat::Raw:
         data = encodeSamples(samples, options.depth, false);
         break;
+    case AudioFormat::Mp3:
+        break;
     }
     return writeFile(path, data, error);
+}
+
+bool exportPianoVideo(const Song &song, const QString &soundFontPath, const QString &path,
+                      const VideoExportOptions &options, const QString &videoTitle,
+                      const ExportProgress &progress, QString &error)
+{
+    if (!ffmpegAvailable()) {
+        error = QStringLiteral("Para exportar el vídeo necesitas FFmpeg.\n\n"
+                               "Instálalo con «sudo apt install ffmpeg».");
+        return false;
+    }
+    if (soundFontPath.isEmpty() || !QFile::exists(soundFontPath)) {
+        error = QStringLiteral("No se encuentra el SoundFont asociado al proyecto.");
+        return false;
+    }
+    if (song.bpm < 30.0 || song.bpm > 300.0) {
+        error = QStringLiteral("El tempo del proyecto no es válido para exportar el vídeo.");
+        return false;
+    }
+    if (options.width < 640 || options.height < 360 || options.width % 4 != 0 ||
+        options.height % 2 != 0 || options.framesPerSecond < 15 || options.framesPerSecond > 60 ||
+        options.sampleRate < 8000 || options.sampleRate > 192000 || options.tailSeconds < 0.0 ||
+        !std::isfinite(options.tailSeconds)) {
+        error = QStringLiteral("La resolución, los FPS o la frecuencia de audio no son válidos.");
+        return false;
+    }
+
+    QTemporaryDir temporary;
+    if (!temporary.isValid()) {
+        error = QStringLiteral("No se pudo crear el directorio temporal para el vídeo.");
+        return false;
+    }
+    const QString audioPath = temporary.filePath(QStringLiteral("audio-temporal.wav"));
+    const QByteArray audio = wavForSong(song, soundFontPath, options.sampleRate, options.tailSeconds, error);
+    if (audio.isEmpty())
+        return false;
+    if (!writeFile(audioPath, audio, error))
+        return false;
+
+    const double duration = beatsToSeconds(songLengthBeats(song), song.bpm) + options.tailSeconds;
+    const int totalFrames = std::max(1, static_cast<int>(std::ceil(duration * options.framesPerSecond)));
+    const QString executable = ffmpegPath();
+    const QString temporaryVideo = temporary.filePath(QStringLiteral("video-temporal.mp4"));
+    QProcess process;
+    process.setProgram(executable);
+    process.setArguments({QStringLiteral("-y"), QStringLiteral("-v"), QStringLiteral("error"),
+                          QStringLiteral("-f"), QStringLiteral("rawvideo"),
+                          QStringLiteral("-pixel_format"), QStringLiteral("rgb24"),
+                          QStringLiteral("-video_size"), QStringLiteral("%1x%2").arg(options.width).arg(options.height),
+                          QStringLiteral("-framerate"), QString::number(options.framesPerSecond),
+                          QStringLiteral("-i"), QStringLiteral("pipe:0"),
+                          QStringLiteral("-i"), audioPath,
+                          QStringLiteral("-map"), QStringLiteral("0:v:0"),
+                          QStringLiteral("-map"), QStringLiteral("1:a:0"),
+                          QStringLiteral("-c:v"), QStringLiteral("libx264"),
+                          QStringLiteral("-preset"), QStringLiteral("veryfast"),
+                          QStringLiteral("-crf"), QStringLiteral("18"),
+                          QStringLiteral("-pix_fmt"), QStringLiteral("yuv420p"),
+                          QStringLiteral("-c:a"), QStringLiteral("aac"),
+                          QStringLiteral("-b:a"), QStringLiteral("192k"),
+                          QStringLiteral("-shortest"), QStringLiteral("-movflags"),
+                          QStringLiteral("+faststart"), temporaryVideo});
+    process.setProcessChannelMode(QProcess::SeparateChannels);
+    process.start();
+    if (!process.waitForStarted(10000)) {
+        error = QStringLiteral("No se pudo iniciar FFmpeg: %1").arg(process.errorString());
+        return false;
+    }
+
+    for (int frameIndex = 0; frameIndex < totalFrames; ++frameIndex) {
+        if (progress && !progress(frameIndex, totalFrames)) {
+            process.closeWriteChannel();
+            process.terminate();
+            if (!process.waitForFinished(1500)) {
+                process.kill();
+                process.waitForFinished();
+            }
+            error = QStringLiteral("Exportación de vídeo cancelada.");
+            return false;
+        }
+        if (process.state() != QProcess::Running) {
+            error = QStringLiteral("FFmpeg terminó antes de recibir todos los fotogramas.\n\n%1")
+                        .arg(QString::fromLocal8Bit(process.readAllStandardError()).trimmed());
+            return false;
+        }
+
+        const double seconds = static_cast<double>(frameIndex) / options.framesPerSecond;
+        const double beat = seconds * song.bpm / 60.0;
+        const QImage image = renderPianoVideoFrame(song, beat, videoTitle, options.width, options.height);
+        const qint64 frameBytes = static_cast<qint64>(image.bytesPerLine()) * image.height();
+        if (process.write(reinterpret_cast<const char *>(image.constBits()), frameBytes) != frameBytes) {
+            process.kill();
+            process.waitForFinished();
+            error = QStringLiteral("No se pudieron enviar los fotogramas a FFmpeg.");
+            return false;
+        }
+        while (process.bytesToWrite() > 5 * 1024 * 1024) {
+            if (!process.waitForBytesWritten(30000)) {
+                error = QStringLiteral("FFmpeg interrumpió la codificación.\n\n%1")
+                            .arg(QString::fromLocal8Bit(process.readAllStandardError()).trimmed());
+                process.kill();
+                process.waitForFinished();
+                return false;
+            }
+        }
+    }
+    if (progress)
+        progress(totalFrames, totalFrames);
+    process.closeWriteChannel();
+    if (!process.waitForFinished(-1)) {
+        process.kill();
+        process.waitForFinished();
+        error = QStringLiteral("No se pudo finalizar la codificación del vídeo: %1").arg(process.errorString());
+        return false;
+    }
+    if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
+        error = QStringLiteral("FFmpeg no pudo codificar el vídeo.\n\n%1")
+                    .arg(QString::fromLocal8Bit(process.readAllStandardError()).trimmed());
+        return false;
+    }
+    if (!QFileInfo::exists(temporaryVideo) || QFileInfo(temporaryVideo).size() <= 0) {
+        error = QStringLiteral("FFmpeg terminó sin generar un vídeo válido.");
+        return false;
+    }
+    return copyFileAtomically(temporaryVideo, path, error);
 }
 
 bool exportMidi(const Song &song, const QString &path, QString &error)

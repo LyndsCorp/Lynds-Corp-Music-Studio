@@ -24,6 +24,7 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFrame>
+#include <QEvent>
 #include <QHBoxLayout>
 #include <QInputDialog>
 #include <QItemSelectionModel>
@@ -34,6 +35,8 @@
 #include <QListWidget>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QProgressDialog>
+#include <QPainter>
 #include <QRandomGenerator>
 #include <QShortcut>
 #include <QSlider>
@@ -104,6 +107,68 @@ void warnUnavailableTrackPresets(QWidget *parent, const Song &song,
             .arg(unavailable.join(QLatin1Char('\n'))));
 }
 
+class PianoKeyboardOverlay final : public QWidget {
+public:
+    PianoKeyboardOverlay(PianoRoll *roll, QScrollArea *scrollArea)
+        : QWidget(scrollArea->viewport()), m_roll(roll), m_scrollArea(scrollArea)
+    {
+        setFocusPolicy(Qt::NoFocus);
+        setAttribute(Qt::WA_OpaquePaintEvent, false);
+        m_scrollArea->viewport()->installEventFilter(this);
+        connect(m_scrollArea->horizontalScrollBar(), &QScrollBar::valueChanged,
+                this, [this] { syncPosition(); });
+        connect(m_scrollArea->verticalScrollBar(), &QScrollBar::valueChanged,
+                this, [this] { syncPosition(); });
+        connect(m_scrollArea->horizontalScrollBar(), &QScrollBar::rangeChanged,
+                this, [this] { syncPosition(); });
+        connect(m_scrollArea->verticalScrollBar(), &QScrollBar::rangeChanged,
+                this, [this] { syncPosition(); });
+        connect(m_roll, &PianoRoll::extentChanged, this, [this] { syncPosition(); });
+        show();
+        syncPosition();
+    }
+
+    void syncPosition()
+    {
+        if (!m_roll || !m_scrollArea)
+            return;
+        QWidget *viewport = m_scrollArea->viewport();
+        if (m_roll->verticalMode()) {
+            setGeometry(-m_scrollArea->horizontalScrollBar()->value(),
+                        viewport->height() - m_roll->keyboardOverlayHeight(),
+                        m_roll->keyboardOverlayWidth(), m_roll->keyboardOverlayHeight());
+        } else {
+            setGeometry(0, -m_scrollArea->verticalScrollBar()->value(),
+                        m_roll->keyboardOverlayWidth(), m_roll->keyboardOverlayHeight());
+        }
+        raise();
+        update();
+    }
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        if (watched == m_scrollArea->viewport() && event->type() == QEvent::Resize) {
+            if (m_roll->verticalMode())
+                m_roll->setVerticalMode(true, m_scrollArea->viewport()->width());
+            syncPosition();
+        }
+        return QWidget::eventFilter(watched, event);
+    }
+
+    void paintEvent(QPaintEvent *) override
+    {
+        if (!m_roll)
+            return;
+        QPainter painter(this);
+        m_roll->paintKeyboardOverlay(painter);
+    }
+
+private:
+    PianoRoll *m_roll = nullptr;
+    QScrollArea *m_scrollArea = nullptr;
+};
+
 }  // namespace
 
 MainWindow::MainWindow()
@@ -136,6 +201,8 @@ MainWindow::MainWindow()
     m_lightMode->blockSignals(false);
     setStyleSheet(studioStyleSheet(lightTheme));
     m_roll->setLightMode(lightTheme);
+    if (m_rollOverlay)
+        m_rollOverlay->update();
 
     restoreLastSession();
     refreshAll();
@@ -226,6 +293,8 @@ void MainWindow::buildUi()
         setStyleSheet(studioStyleSheet(light));
         if (m_roll)
             m_roll->setLightMode(light);
+        if (m_rollOverlay)
+            m_rollOverlay->update();
         m_settings.setValue(QStringLiteral("lightTheme"), light);
         syncLyndsSettings(m_settings);
     });
@@ -238,6 +307,7 @@ void MainWindow::buildUi()
     connect(saveAsBtn, &QPushButton::clicked, this, [this] { saveProject(true); });
     auto *exportMenu = new QMenu(exportBtn);
     exportMenu->addAction(QStringLiteral("Audio…"), this, [this] { exportAudioDialog(); });
+    exportMenu->addAction(QStringLiteral("Vídeo piano…"), this, [this] { exportVideoDialog(); });
     exportMenu->addAction(QStringLiteral("MIDI…"), this, [this] { exportMidiDialog(); });
     exportMenu->addAction(QStringLiteral("Lista de notas CSV…"), this, [this] { exportCsvDialog(); });
     exportBtn->setMenu(exportMenu);
@@ -457,6 +527,15 @@ void MainWindow::buildUi()
     auto *compPage = new QWidget;
     auto *compLayout = new QVBoxLayout(compPage);
     compLayout->setContentsMargins(8, 8, 8, 8);
+    auto *rollToolbar = new QHBoxLayout;
+    rollToolbar->addWidget(new QLabel(QStringLiteral("Vista del piano:")));
+    m_rollMode = new QComboBox;
+    m_rollMode->addItem(QStringLiteral("Horizontal · piano roll"), false);
+    m_rollMode->addItem(QStringLiteral("Vertical · teclado"), true);
+    rollToolbar->addWidget(m_rollMode);
+    rollToolbar->addStretch(1);
+    compLayout->addLayout(rollToolbar);
+
     m_roll = new PianoRoll(m_project);
     auto *rollScroll = new QScrollArea;
     rollScroll->setWidget(m_roll);
@@ -466,6 +545,16 @@ void MainWindow::buildUi()
     // melodic register instead of showing only the very highest MIDI notes.
     QTimer::singleShot(0, rollScroll, [rollScroll] {
         rollScroll->verticalScrollBar()->setValue((kHighestPitch - 84) * 15);
+    });
+    m_rollOverlay = new PianoKeyboardOverlay(m_roll, rollScroll);
+    connect(m_rollMode, qOverload<int>(&QComboBox::currentIndexChanged), this,
+            [this, rollScroll](int index) {
+        const bool vertical = m_rollMode->itemData(index).toBool();
+        m_roll->setVerticalMode(vertical, rollScroll->viewport()->width());
+        rollScroll->horizontalScrollBar()->setValue(0);
+        rollScroll->verticalScrollBar()->setValue(vertical ? 0 : (kHighestPitch - 84) * 15);
+        if (auto *overlay = dynamic_cast<PianoKeyboardOverlay *>(m_rollOverlay))
+            overlay->syncPosition();
     });
     compLayout->addWidget(rollScroll, 1);
 
@@ -1053,13 +1142,15 @@ void MainWindow::exportAudioDialog()
         return;
     }
     const Song &song = m_project.song();
-    ExportOptions opts;
-    const double seconds = beatsToSeconds(songLengthBeats(song), song.bpm);
-    if (!chooseExportOptions(this, opts, seconds))
-        return;
-
     const QString base = QFileInfo(m_project.filePath().isEmpty() ? QStringLiteral("Mi canción.lcms")
                                                                    : m_project.filePath()).completeBaseName();
+    ExportOptions opts;
+    ExportMetadata metadata;
+    metadata.title = base;
+    const double seconds = beatsToSeconds(songLengthBeats(song), song.bpm);
+    if (!chooseExportOptions(this, opts, metadata, seconds))
+        return;
+
     const QString suffix = formatSuffix(opts.format);
     QString path = QFileDialog::getSaveFileName(this, QStringLiteral("Exportar audio"),
                                                 base + QLatin1Char('.') + suffix,
@@ -1071,13 +1162,59 @@ void MainWindow::exportAudioDialog()
 
     QString error;
     QApplication::setOverrideCursor(Qt::WaitCursor);
-    const bool ok = exportAudio(song, song.soundFontPath, path, opts, error);
+    const bool ok = exportAudio(song, song.soundFontPath, path, opts, metadata, error);
     QApplication::restoreOverrideCursor();
     if (!ok) {
         QMessageBox::critical(this, QStringLiteral("No se pudo exportar"), error);
         return;
     }
     statusBar()->showMessage(QStringLiteral("Exportado: %1").arg(QFileInfo(path).fileName()), 5000);
+}
+
+void MainWindow::exportVideoDialog()
+{
+    if (!m_audio.hasSoundFont()) {
+        QMessageBox::information(this, QStringLiteral("Falta el SoundFont"),
+                                 QStringLiteral("Carga un SoundFont para exportar el vídeo con audio."));
+        return;
+    }
+    const QString base = QFileInfo(m_project.filePath().isEmpty() ? QStringLiteral("Mi canción.lcms")
+                                                                   : m_project.filePath()).completeBaseName();
+    QString path = QFileDialog::getSaveFileName(this, QStringLiteral("Exportar vídeo de piano"),
+                                                base + QStringLiteral(".mp4"),
+                                                QStringLiteral("Vídeo MP4 (*.mp4)"));
+    if (path.isEmpty())
+        return;
+    if (!path.endsWith(QStringLiteral(".mp4"), Qt::CaseInsensitive))
+        path += QStringLiteral(".mp4");
+
+    VideoExportOptions options;
+    QProgressDialog progress(QStringLiteral("Renderizando las notas y el audio…"),
+                             QStringLiteral("Cancelar"), 0, 100, this);
+    progress.setWindowTitle(QStringLiteral("Exportar vídeo de piano"));
+    progress.setWindowModality(Qt::WindowModal);
+    progress.setMinimumDuration(0);
+    progress.setAutoClose(false);
+    progress.setAutoReset(false);
+
+    QString error;
+    const bool ok = exportPianoVideo(
+        m_project.song(), m_project.song().soundFontPath, path, options, base,
+        [&progress](int current, int total) {
+            progress.setMaximum(std::max(1, total));
+            progress.setValue(current);
+            QApplication::processEvents();
+            return !progress.wasCanceled();
+        }, error);
+    if (!ok) {
+        if (error != QStringLiteral("Exportación de vídeo cancelada."))
+            QMessageBox::critical(this, QStringLiteral("No se pudo exportar el vídeo"), error);
+        else
+            statusBar()->showMessage(QStringLiteral("Exportación de vídeo cancelada."), 4000);
+        return;
+    }
+    progress.setValue(progress.maximum());
+    statusBar()->showMessage(QStringLiteral("Vídeo exportado: %1").arg(QFileInfo(path).fileName()), 6000);
 }
 
 void MainWindow::exportMidiDialog()

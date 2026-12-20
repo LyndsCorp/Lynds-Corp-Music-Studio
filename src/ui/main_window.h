@@ -62,6 +62,7 @@ private:
     bool saveProject(bool saveAs);
     bool confirmDiscard();
     void exportAudioDialog();
+    void exportVideoDialog();
     void exportMidiDialog();
     void exportCsvDialog();
 
@@ -111,6 +112,8 @@ private:
     QCheckBox *m_trackSolo = nullptr;
     QCheckBox *m_lightMode = nullptr;
     QComboBox *m_snap = nullptr;
+    QComboBox *m_rollMode = nullptr;
+    QWidget *m_rollOverlay = nullptr;
     PianoRoll *m_roll = nullptr;
     MixerView *m_mixer = nullptr;
 };

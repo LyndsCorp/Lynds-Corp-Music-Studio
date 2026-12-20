@@ -13,6 +13,8 @@
 #include <QDialogButtonBox>
 #include <QFormLayout>
 #include <QFrame>
+#include <QFileDialog>
+#include <QGroupBox>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QInputDialog>
@@ -299,14 +301,15 @@ void editEffects(QWidget *parent, const Effects &initial, const std::function<vo
     dlg.exec();
 }
 
-bool chooseExportOptions(QWidget *parent, ExportOptions &opts, double songSeconds)
+bool chooseExportOptions(QWidget *parent, ExportOptions &opts, ExportMetadata &metadata, double songSeconds)
 {
     QDialog dlg(parent);
     dlg.setWindowTitle(QStringLiteral("Opciones de exportación de audio"));
     auto *form = new QFormLayout;
 
     auto *format = new QComboBox;
-    for (AudioFormat f : {AudioFormat::Wav, AudioFormat::Aiff, AudioFormat::Au, AudioFormat::Flac, AudioFormat::Raw})
+    for (AudioFormat f : {AudioFormat::Wav, AudioFormat::Mp3, AudioFormat::Flac,
+                          AudioFormat::Aiff, AudioFormat::Au, AudioFormat::Raw})
         format->addItem(formatName(f), static_cast<int>(f));
     format->setCurrentIndex(std::max(0, format->findData(static_cast<int>(opts.format))));
     form->addRow(QStringLiteral("Formato:"), format);
@@ -326,12 +329,49 @@ bool chooseExportOptions(QWidget *parent, ExportOptions &opts, double songSecond
     channels->setCurrentIndex(opts.channels == 1 ? 1 : 0);
     form->addRow(QStringLiteral("Canales:"), channels);
 
+    auto *bitrate = new QComboBox;
+    for (int value : {128, 192, 256, 320})
+        bitrate->addItem(QStringLiteral("%1 kb/s").arg(value), value);
+    bitrate->setCurrentIndex(std::max(0, bitrate->findData(opts.mp3Bitrate)));
+    form->addRow(QStringLiteral("Calidad MP3:"), bitrate);
+
     auto *tail = new QDoubleSpinBox;
     tail->setRange(0.0, 10.0);
     tail->setSingleStep(0.5);
     tail->setSuffix(QStringLiteral(" s"));
     tail->setValue(opts.tailSeconds);
     form->addRow(QStringLiteral("Cola de reverb:"), tail);
+
+    auto *metadataBox = new QGroupBox(QStringLiteral("Metadatos y portada (MP3)"));
+    auto *metadataForm = new QFormLayout(metadataBox);
+    auto *title = new QLineEdit(metadata.title);
+    auto *artist = new QLineEdit(metadata.artist);
+    auto *album = new QLineEdit(metadata.album);
+    auto *year = new QLineEdit(metadata.year);
+    year->setMaxLength(4);
+    auto *genre = new QLineEdit(metadata.genre);
+    auto *comment = new QLineEdit(metadata.comment);
+    metadataForm->addRow(QStringLiteral("Título:"), title);
+    metadataForm->addRow(QStringLiteral("Artista:"), artist);
+    metadataForm->addRow(QStringLiteral("Álbum:"), album);
+    metadataForm->addRow(QStringLiteral("Año:"), year);
+    metadataForm->addRow(QStringLiteral("Género:"), genre);
+    metadataForm->addRow(QStringLiteral("Comentario:"), comment);
+    auto *coverRow = new QHBoxLayout;
+    auto *coverPath = new QLineEdit(metadata.coverPath);
+    coverPath->setReadOnly(true);
+    coverPath->setPlaceholderText(QStringLiteral("Sin portada seleccionada"));
+    auto *coverButton = new QPushButton(QStringLiteral("Elegir imagen…"));
+    coverRow->addWidget(coverPath, 1);
+    coverRow->addWidget(coverButton);
+    metadataForm->addRow(QStringLiteral("Portada:"), coverRow);
+    QObject::connect(coverButton, &QPushButton::clicked, &dlg, [&] {
+        const QString path = QFileDialog::getOpenFileName(
+            &dlg, QStringLiteral("Elegir portada"), QString(),
+            QStringLiteral("Imágenes (*.png *.jpg *.jpeg *.webp *.bmp)"));
+        if (!path.isEmpty())
+            coverPath->setText(path);
+    });
 
     auto *estimate = new QLabel;
     estimate->setWordWrap(true);
@@ -365,23 +405,36 @@ bool chooseExportOptions(QWidget *parent, ExportOptions &opts, double songSecond
         if (currentFormat() == AudioFormat::Flac) {
             bytes *= 0.6;
             note = QStringLiteral(" (FLAC: estimación, depende del contenido)");
+        } else if (currentFormat() == AudioFormat::Mp3) {
+            bytes = (songSeconds + tail->value()) * bitrate->currentData().toInt() * 1000.0 / 8.0;
+            note = QStringLiteral(" (MP3: aproximado)");
         }
         const double mb = bytes / (1024.0 * 1024.0);
         estimate->setText(QStringLiteral("%1 MB%2").arg(QLocale().toString(mb, 'f', 2)).arg(note));
     };
 
-    QObject::connect(format, &QComboBox::currentIndexChanged, &dlg, [&] { refillDepths(); updateEstimate(); });
     QObject::connect(depth, &QComboBox::currentIndexChanged, &dlg, [&] { updateEstimate(); });
     QObject::connect(rate, &QComboBox::currentIndexChanged, &dlg, [&] { updateEstimate(); });
     QObject::connect(channels, &QComboBox::currentIndexChanged, &dlg, [&] { updateEstimate(); });
+    QObject::connect(bitrate, &QComboBox::currentIndexChanged, &dlg, [&] { updateEstimate(); });
     QObject::connect(tail, &QDoubleSpinBox::valueChanged, &dlg, [&] { updateEstimate(); });
+    auto updateFormatFields = [&] {
+        const bool mp3 = currentFormat() == AudioFormat::Mp3;
+        bitrate->setVisible(mp3);
+        metadataBox->setVisible(mp3);
+        updateEstimate();
+    };
+    QObject::connect(format, &QComboBox::currentIndexChanged, &dlg, [&] {
+        refillDepths();
+        updateFormatFields();
+    });
 
     // Initial depth list uses the stored option; then fill the estimate.
     refillDepths();
     const int wanted = static_cast<int>(opts.depth);
     if (const int idx = depth->findData(wanted); idx >= 0)
         depth->setCurrentIndex(idx);
-    updateEstimate();
+    updateFormatFields();
 
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
@@ -389,6 +442,7 @@ bool chooseExportOptions(QWidget *parent, ExportOptions &opts, double songSecond
 
     auto *layout = new QVBoxLayout(&dlg);
     layout->addLayout(form);
+    layout->addWidget(metadataBox);
     layout->addWidget(buttons);
 
     if (dlg.exec() != QDialog::Accepted)
@@ -399,6 +453,14 @@ bool chooseExportOptions(QWidget *parent, ExportOptions &opts, double songSecond
     opts.sampleRate = rate->currentData().toInt();
     opts.channels = channels->currentData().toInt();
     opts.tailSeconds = tail->value();
+    opts.mp3Bitrate = bitrate->currentData().toInt();
+    metadata.title = title->text().trimmed();
+    metadata.artist = artist->text().trimmed();
+    metadata.album = album->text().trimmed();
+    metadata.year = year->text().trimmed();
+    metadata.genre = genre->text().trimmed();
+    metadata.comment = comment->text().trimmed();
+    metadata.coverPath = coverPath->text();
     return true;
 }
 
